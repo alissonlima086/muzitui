@@ -1,0 +1,22 @@
+# Binaries
+bin/
+/music
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test and coverage
+*.out
+*.test
+
+# Go workspace
+go.work
+go.work.sum
+
+# Temporary files and caches
+.cache/
+tmp/
+*.sock
+*.db
+*.db-journal
