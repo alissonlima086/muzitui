@@ -294,6 +294,11 @@ func TestPlayerAutoAdvance_RealMpv(t *testing.T) {
 	}
 
 	tempDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tempDir, "mpv.conf"), []byte("ao=null\n"), 0600); err != nil {
+		t.Fatalf("failed to configure mpv audio output: %v", err)
+	}
+	t.Setenv("MPV_HOME", tempDir)
+
 	f1 := filepath.Join(tempDir, "track1.wav")
 	f2 := filepath.Join(tempDir, "track2.wav")
 	if err := createSilenceWav(f1, 0.3); err != nil {

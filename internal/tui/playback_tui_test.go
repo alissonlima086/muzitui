@@ -182,6 +182,8 @@ func TestTUI_ShortcutsRefinement(t *testing.T) {
 }
 
 func TestTUI_HelpModal_KittyCoverHidingAndRestoration(t *testing.T) {
+	t.Setenv("KITTY_WINDOW_ID", "1")
+
 	application := setupTestApp(t)
 	defer application.Close()
 
