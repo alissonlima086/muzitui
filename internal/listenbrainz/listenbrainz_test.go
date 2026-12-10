@@ -422,6 +422,7 @@ func TestHTTPFailuresAndTimeout(t *testing.T) {
 	client := NewClient(ts.URL, "test-token")
 	st := newMockStorage()
 	svc := NewService(client, st, true)
+	defer svc.Close()
 
 	track := &library.Track{ID: "t-fail", Title: "Fail Track", Duration: 60}
 	svc.OnTrackStarted(track)
@@ -429,8 +430,9 @@ func TestHTTPFailuresAndTimeout(t *testing.T) {
 		svc.OnPositionUpdate(pos, true)
 	}
 
-	// Executa sync com falha
-	svc.Sync()
+	// OnPositionUpdate schedules the sync. Wait for it to persist the failure
+	// before reading the queue.
+	svc.wg.Wait()
 
 	pending, err := st.GetPendingScrobbles(10)
 	if err != nil || len(pending) != 1 {
