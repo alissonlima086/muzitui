@@ -1,39 +1,40 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-
-	"github.com/joho/godotenv"
 )
 
-// Config holds the application configuration loaded from environment or .env.
+// Config is the runtime representation of the persisted application settings.
 type Config struct {
-	MusicDirs            []string
-	ScanOnStartup        bool
-	DatabasePath         string
-	CoverCacheDir        string
-	MpvPath              string
-	MpvSocket            string
-	DefaultVolume        int
-	ListenBrainzEnabled  bool
-	ListenBrainzAPIURL   string
-	ListenBrainzToken    string
+	ConfigPath                  string
+	VaultPath                   string
+	MusicDirs                   []string
+	ScanOnStartup               bool
+	DatabasePath                string
+	CoverCacheDir               string
+	MpvPath                     string
+	DefaultVolume               int
+	ListenBrainzEnabled         bool
+	ListenBrainzAPIURL          string
+	ListenBrainzTokenConfigured bool
+	ListenBrainzKeyringCache    bool
+	LyricsOffsetMs              int
+	Language                    string
+	MprisEnabled                bool
+	NoColor                     bool
+	Shortcuts                   map[string]string
 }
 
-// Load reads configuration from .env and environment variables.
-func Load(envPath string) (*Config, error) {
-	// Try loading .env if specified or present
-	if envPath != "" {
-		_ = godotenv.Load(envPath)
-	} else {
-		// Look for .env in current directory
-		if _, err := os.Stat(".env"); err == nil {
-			_ = godotenv.Load(".env")
-		}
+// Load reads the selected TOML file or the default XDG configuration.
+func Load(configPath string) (*Config, error) {
+	repo := NewRepository(configPath)
+	fileCfg, err := repo.Load()
+	if err != nil && (configPath != "" || !errors.Is(err, os.ErrNotExist)) {
+		return nil, err
 	}
 
 	home, _ := os.UserHomeDir()
@@ -42,17 +43,41 @@ func Load(envPath string) (*Config, error) {
 		cacheDir = filepath.Join(home, ".cache")
 	}
 
+	dataDir, err := ResolveDefaultDataDir()
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve data directory: %w", err)
+	}
+	vaultPath := filepath.Join(dataDir, "secrets.v2")
+	if configPath != "" {
+		absConfig, absErr := filepath.Abs(repo.Path())
+		if absErr != nil {
+			return nil, fmt.Errorf("failed to resolve absolute config path: %w", absErr)
+		}
+		vaultPath = filepath.Join(filepath.Dir(absConfig), "secrets.v2")
+	}
+
 	cfg := &Config{
-		MusicDirs:           parseMusicDirs(os.Getenv("MUSIC_DIRS")),
-		ScanOnStartup:       getEnvBool("SCAN_ON_STARTUP", true),
-		DatabasePath:        getEnvString("DATABASE_PATH", "./data/music.db"),
-		CoverCacheDir:       filepath.Join(cacheDir, "music", "covers"),
-		MpvPath:             getEnvString("MPV_PATH", "mpv"),
-		MpvSocket:           filepath.Join(os.TempDir(), fmt.Sprintf("music-mpv-%d.sock", os.Getuid())),
-		DefaultVolume:       getEnvInt("DEFAULT_VOLUME", 80),
-		ListenBrainzEnabled: getEnvBool("LISTENBRAINZ_ENABLED", false),
-		ListenBrainzAPIURL:  getEnvString("LISTENBRAINZ_API_URL", "https://api.listenbrainz.org"),
-		ListenBrainzToken:    strings.TrimSpace(os.Getenv("LISTENBRAINZ_TOKEN")),
+		ConfigPath:               repo.Path(),
+		VaultPath:                vaultPath,
+		MusicDirs:                []string{filepath.Join(home, "Music")},
+		ScanOnStartup:            true,
+		DatabasePath:             filepath.Join(dataDir, "music.db"),
+		CoverCacheDir:            filepath.Join(cacheDir, "music", "covers"),
+		MpvPath:                  "mpv",
+		DefaultVolume:            80,
+		ListenBrainzEnabled:      false,
+		ListenBrainzAPIURL:       "https://api.listenbrainz.org",
+		ListenBrainzKeyringCache: true,
+		LyricsOffsetMs:           300,
+		Language:                 detectSystemLanguage(),
+		MprisEnabled:             true,
+		NoColor:                  os.Getenv("NO_COLOR") != "",
+		Shortcuts: map[string]string{
+			"play_pause": "p", "favorite": "f", "add_queue": "a", "next": "n", "previous": "N",
+		},
+	}
+	if fileCfg != nil {
+		ApplyFile(cfg, fileCfg)
 	}
 
 	// Expand home directory in paths if needed
@@ -61,72 +86,29 @@ func Load(envPath string) (*Config, error) {
 		cfg.MusicDirs[i] = expandPath(dir, home)
 	}
 
-	// Ensure directories exist
-	if err := os.MkdirAll(filepath.Dir(cfg.DatabasePath), 0755); err != nil {
+	// Ensure directories exist with restricted permissions (0700)
+	if err := os.MkdirAll(filepath.Dir(cfg.DatabasePath), 0700); err != nil {
 		return nil, fmt.Errorf("failed to create database directory: %w", err)
 	}
-	if err := os.MkdirAll(cfg.CoverCacheDir, 0755); err != nil {
+	if err := os.MkdirAll(cfg.CoverCacheDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create cover cache directory: %w", err)
 	}
 
 	return cfg, nil
 }
 
-func parseMusicDirs(val string) []string {
-	if strings.TrimSpace(val) == "" {
-		return []string{"/mnt/hd/Music/"}
-	}
-	parts := strings.Split(val, ";")
-	if len(parts) == 1 && !strings.Contains(val, ";") {
-		// Fallback for single path or newline-separated
-		parts = strings.FieldsFunc(val, func(r rune) bool {
-			return r == '\n' || r == ';'
-		})
-	}
-
-	var res []string
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			res = append(res, trimmed)
+func detectSystemLanguage() string {
+	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+		locale := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+		if locale == "" {
+			continue
 		}
+		if strings.HasPrefix(locale, "pt") {
+			return "pt"
+		}
+		return "en"
 	}
-	if len(res) == 0 {
-		return []string{"/mnt/hd/Music/"}
-	}
-	return res
-}
-
-func getEnvString(key, defaultVal string) string {
-	val := os.Getenv(key)
-	if strings.TrimSpace(val) == "" {
-		return defaultVal
-	}
-	return strings.TrimSpace(val)
-}
-
-func getEnvInt(key string, defaultVal int) int {
-	val := os.Getenv(key)
-	if val == "" {
-		return defaultVal
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(val))
-	if err != nil {
-		return defaultVal
-	}
-	return n
-}
-
-func getEnvBool(key string, defaultVal bool) bool {
-	val := os.Getenv(key)
-	if val == "" {
-		return defaultVal
-	}
-	b, err := strconv.ParseBool(strings.TrimSpace(val))
-	if err != nil {
-		return defaultVal
-	}
-	return b
+	return "en"
 }
 
 func expandPath(path, home string) string {

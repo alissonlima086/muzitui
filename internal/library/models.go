@@ -26,27 +26,39 @@ type Album struct {
 
 // Track represents an individual audio file.
 type Track struct {
-	ID                string  `json:"id"`
-	Path              string  `json:"path"`
-	Title             string  `json:"title"`
-	ArtistID          string  `json:"artistId"`
-	ArtistName        string  `json:"artistName"`
-	AlbumID           string  `json:"albumId"`
-	AlbumTitle        string  `json:"albumTitle"`
-	AlbumArtist       string  `json:"albumArtist"`
-	TrackNumber       int     `json:"trackNumber"`
-	DiscNumber        int     `json:"discNumber"`
-	Year              int     `json:"year"`
-	Duration          float64 `json:"duration"` // in seconds
-	Format            string  `json:"format"`
-	Size              int64   `json:"size"`
-	ModTime           int64   `json:"modTime"`
-	CoverArtPath      string  `json:"coverArtPath"`
+	ID                        string  `json:"id"`
+	Fingerprint               string  `json:"fingerprint,omitempty"`
+	Path                      string  `json:"path"`
+	Title                     string  `json:"title"`
+	ArtistID                  string  `json:"artistId"`
+	ArtistName                string  `json:"artistName"`
+	AlbumID                   string  `json:"albumId"`
+	AlbumTitle                string  `json:"albumTitle"`
+	AlbumArtist               string  `json:"albumArtist"`
+	TrackNumber               int     `json:"trackNumber"`
+	DiscNumber                int     `json:"discNumber"`
+	Year                      int     `json:"year"`
+	Duration                  float64 `json:"duration"` // in seconds
+	Format                    string  `json:"format"`
+	Size                      int64   `json:"size"`
+	ModTime                   int64   `json:"modTime"`
+	CoverArtPath              string  `json:"coverArtPath"`
+	MusicBrainzTrackID        string  `json:"musicBrainzTrackId"`
+	MusicBrainzArtistID       string  `json:"musicBrainzArtistId"`
+	MusicBrainzAlbumID        string  `json:"musicBrainzAlbumId"`
+	MusicBrainzReleaseGroupID string  `json:"musicBrainzReleaseGroupId"`
+	IsSingle                  bool    `json:"isSingle"`
+	IsAvailable               bool    `json:"isAvailable"`
+	PlayCount                 int     `json:"playCount,omitempty"`
+}
+
+// TrackFileInfo stores file metadata for incremental scanning.
+type TrackFileInfo struct {
+	ID                 string `json:"id"`
+	Fingerprint        string `json:"fingerprint"`
 	MusicBrainzTrackID string `json:"musicBrainzTrackId"`
-	MusicBrainzArtistID string `json:"musicBrainzArtistId"`
-	MusicBrainzAlbumID string `json:"musicBrainzAlbumId"`
-	MusicBrainzReleaseGroupID string `json:"musicBrainzReleaseGroupId"`
-	IsSingle          bool    `json:"isSingle"`
+	ModTime            int64  `json:"modTime"`
+	Size               int64  `json:"size"`
 }
 
 // Playlist represents a user-curated playlist.
@@ -65,6 +77,7 @@ const (
 	ScrobbleStatusSubmitting ScrobbleStatus = "submitting"
 	ScrobbleStatusSent       ScrobbleStatus = "sent"
 	ScrobbleStatusFailed     ScrobbleStatus = "failed"
+	ScrobbleStatusPermanent  ScrobbleStatus = "permanent"
 )
 
 // ScrobbleEntry represents a listen to be submitted to ListenBrainz.
@@ -82,6 +95,17 @@ type ScrobbleEntry struct {
 	Status              ScrobbleStatus `json:"status"`
 	RetryCount          int            `json:"retryCount"`
 	LastError           string         `json:"lastError"`
+	SessionID           string         `json:"sessionId"`
+}
+
+// PlaybackSession is the shared local record behind history and scrobbling.
+type PlaybackSession struct {
+	ID               string
+	Track            Track
+	StartedAt        int64
+	EndedAt          int64
+	DurationListened float64
+	EndReason        string
 }
 
 // SearchResult represents a hit in global search.
@@ -93,6 +117,7 @@ type SearchResult struct {
 	Track      *Track
 	Album      *Album
 	Artist     *Artist
+	Playlist   *Playlist
 }
 
 // FormatDuration formats seconds as MM:SS or HH:MM:SS.

@@ -1,0 +1,679 @@
+package tui
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"music/internal/library"
+	"music/internal/player"
+)
+
+func TestMouseClick_SidebarCategories(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.sidebarVisible = true
+
+	// Category 0: Artistas (Y = 3)
+	// Category 1: Álbuns (Y = 4)
+	// Category 2: Todas as Faixas (Y = 5)
+
+	// Click Category 1 (Álbuns)
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      5,
+		Y:      4,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.activeCategory != CategoryAlbums {
+		t.Fatalf("expected activeCategory CategoryAlbums, got %v", m.activeCategory)
+	}
+	if m.sidebarIndex != 1 {
+		t.Fatalf("expected sidebarIndex 1, got %d", m.sidebarIndex)
+	}
+	if m.activePanel != PanelContent {
+		t.Fatalf("expected activePanel PanelContent after category click, got %d", m.activePanel)
+	}
+
+	// Click Category 2 (Todas as Faixas)
+	newModel, _ = m.Update(tea.MouseClickMsg{
+		X:      10,
+		Y:      5,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.activeCategory != CategoryTracks {
+		t.Fatalf("expected activeCategory CategoryTracks, got %v", m.activeCategory)
+	}
+	if m.sidebarIndex != 2 {
+		t.Fatalf("expected sidebarIndex 2, got %d", m.sidebarIndex)
+	}
+}
+
+func TestMouseClick_ContentSelectionAndAlternation(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.activePanel = PanelSidebar
+	m.activeCategory = CategoryArtists
+	m.artists = []library.Artist{
+		{ID: "1", Name: "Artist 1", AlbumCount: 1, TrackCount: 5},
+		{ID: "2", Name: "Artist 2", AlbumCount: 2, TrackCount: 10},
+		{ID: "3", Name: "Artist 3", AlbumCount: 3, TrackCount: 15},
+		{ID: "4", Name: "Artist 4", AlbumCount: 4, TrackCount: 20},
+	}
+
+	// Click on item 2 (Y = 3 + 2 = 5, X in content area e.g. 40)
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      40,
+		Y:      5,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.activePanel != PanelContent {
+		t.Fatalf("expected activePanel PanelContent, got %d", m.activePanel)
+	}
+	if m.contentIndex != 2 {
+		t.Fatalf("expected contentIndex 2, got %d", m.contentIndex)
+	}
+
+	// Seamless keyboard navigation from mouse selection:
+	// Press 'j' (down) -> should move to index 3
+	newModel, _ = m.Update(tea.KeyPressMsg{Code: 'j'})
+	m = newModel.(Model)
+	if m.contentIndex != 3 {
+		t.Fatalf("expected contentIndex 3 after 'j', got %d", m.contentIndex)
+	}
+
+	// Press 'k' (up) -> should move back to index 2
+	newModel, _ = m.Update(tea.KeyPressMsg{Code: 'k'})
+	m = newModel.(Model)
+	if m.contentIndex != 2 {
+		t.Fatalf("expected contentIndex 2 after 'k', got %d", m.contentIndex)
+	}
+}
+
+func TestMouseDoubleClick_OpenArtistAndAlbum(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	// Seed test database
+	art, err := application.Storage.UpsertArtist("Nightwish")
+	if err != nil {
+		t.Fatalf("upsert artist error: %v", err)
+	}
+	alb, err := application.Storage.UpsertAlbum("Once", art.ID, "Nightwish", 2004, "", false)
+	if err != nil {
+		t.Fatalf("upsert album error: %v", err)
+	}
+	trk := library.Track{
+		ID:         "trk-1",
+		Title:      "Nemo",
+		AlbumID:    alb.ID,
+		AlbumTitle: "Once",
+		ArtistID:   art.ID,
+		ArtistName: "Nightwish",
+		Duration:   276,
+		Path:       "/dummy/path/nemo.flac",
+	}
+	_ = application.Storage.UpsertTrack(&trk)
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.activeCategory = CategoryArtists
+	m.artists = []library.Artist{*art}
+
+	// First click on artist 0 (X=40, Y=3)
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      40,
+		Y:      3,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	if m.contentIndex != 0 {
+		t.Fatalf("expected contentIndex 0, got %d", m.contentIndex)
+	}
+	if m.selectedArtist != nil {
+		t.Fatalf("single click should not open artist")
+	}
+
+	// Double click (second click immediately at same coordinates)
+	newModel, _ = m.Update(tea.MouseClickMsg{
+		X:      40,
+		Y:      3,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	if m.selectedArtist == nil {
+		t.Fatalf("double click should open selected artist")
+	}
+	if m.selectedArtist.Name != "Nightwish" {
+		t.Fatalf("expected selectedArtist Nightwish, got %s", m.selectedArtist.Name)
+	}
+	if len(m.albums) == 0 {
+		t.Fatalf("expected albums to be loaded for artist")
+	}
+
+	// Now in album list for Nightwish: double click on album 0 (X=40, Y=3)
+	// First click:
+	newModel, _ = m.Update(tea.MouseClickMsg{
+		X:      40,
+		Y:      3,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	// Second click immediately:
+	newModel, _ = m.Update(tea.MouseClickMsg{
+		X:      40,
+		Y:      3,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	if m.selectedAlbum == nil {
+		t.Fatalf("double click should open album")
+	}
+	if m.selectedAlbum.Title != "Once" {
+		t.Fatalf("expected selectedAlbum Once, got %s", m.selectedAlbum.Title)
+	}
+	if len(m.tracks) == 0 {
+		t.Fatalf("expected tracks to be loaded for album")
+	}
+}
+
+func TestMouseScroll_Isolation(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.activePanel = PanelSidebar
+	m.sidebarIndex = 0
+	m.contentIndex = 5
+	m.artists = make([]library.Artist, 20)
+	for i := range m.artists {
+		m.artists[i] = library.Artist{ID: string(rune('A' + i)), Name: "Artist"}
+	}
+
+	// 1. Scroll on sidebar (X=10, Y=5)
+	newModel, _ := m.Update(tea.MouseWheelMsg{
+		X:      10,
+		Y:      5,
+		Button: tea.MouseWheelDown,
+	})
+	m = newModel.(Model)
+	if m.sidebarIndex != 1 {
+		t.Fatalf("expected sidebarIndex 1, got %d", m.sidebarIndex)
+	}
+	// Content index must NOT have changed!
+	if m.contentIndex != 5 {
+		t.Fatalf("sidebar scroll should not change contentIndex, got %d", m.contentIndex)
+	}
+
+	// Scroll back up on sidebar
+	newModel, _ = m.Update(tea.MouseWheelMsg{
+		X:      10,
+		Y:      5,
+		Button: tea.MouseWheelUp,
+	})
+	m = newModel.(Model)
+	if m.sidebarIndex != 0 {
+		t.Fatalf("expected sidebarIndex 0, got %d", m.sidebarIndex)
+	}
+
+	// 2. Scroll on content panel (X=50, Y=5)
+	newModel, _ = m.Update(tea.MouseWheelMsg{
+		X:      50,
+		Y:      5,
+		Button: tea.MouseWheelDown,
+	})
+	m = newModel.(Model)
+	if m.contentIndex != 8 { // 5 + 3
+		t.Fatalf("expected contentIndex 8 after wheel down, got %d", m.contentIndex)
+	}
+
+	newModel, _ = m.Update(tea.MouseWheelMsg{
+		X:      50,
+		Y:      5,
+		Button: tea.MouseWheelUp,
+	})
+	m = newModel.(Model)
+	if m.contentIndex != 5 { // 8 - 3
+		t.Fatalf("expected contentIndex 5 after wheel up, got %d", m.contentIndex)
+	}
+}
+
+func TestMouseClickKeepsScrolledAlbumOnSameRow(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.activePanel = PanelContent
+	m.activeCategory = CategoryAlbums
+	m.albums = make([]library.Album, 65)
+	for i := range m.albums {
+		title := fmt.Sprintf("Album %02d", i)
+		m.albums[i] = library.Album{ID: title, Title: title, ArtistName: "Artist"}
+	}
+
+	const x, y = 40, 7
+	for range 9 {
+		updated, _ := m.Update(tea.MouseWheelMsg{X: x, Y: y, Button: tea.MouseWheelDown})
+		m = updated.(Model)
+	}
+	hit := m.resolveHitbox(x, y)
+	if hit.Type != HitboxContentItem || hit.Index <= y {
+		t.Fatalf("expected to hit a scrolled album, got %+v", hit)
+	}
+	album := m.albums[hit.Index]
+	checkRow := func(m Model) {
+		t.Helper()
+		row := strings.Split(m.View().Content, "\n")[y]
+		if !strings.Contains(row, album.Title) {
+			t.Fatalf("expected %q on row %d, got %q", album.Title, y, row)
+		}
+		if got := m.resolveHitbox(x, y); got.Type != HitboxContentItem || got.Index != hit.Index {
+			t.Fatalf("expected album index %d on row %d, got %+v", hit.Index, y, got)
+		}
+	}
+	checkRow(m)
+
+	click := tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft}
+	updated, _ := m.Update(click)
+	m = updated.(Model)
+	if m.contentIndex != hit.Index || m.selectedAlbum != nil {
+		t.Fatalf("expected a single click to select album index %d, got %d", hit.Index, m.contentIndex)
+	}
+	checkRow(m)
+
+	updated, _ = m.Update(click)
+	m = updated.(Model)
+	if m.selectedAlbum == nil || m.selectedAlbum.ID != album.ID {
+		t.Fatalf("expected double click to open %q, got %+v", album.ID, m.selectedAlbum)
+	}
+
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'h'})
+	checkRow(updated.(Model))
+}
+
+func TestMouseScroll_PlayerVolume(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	application.Player.SetVolume(80)
+	m.playerStatus = application.Player.GetStatus()
+
+	playerStartY := m.height - 6 // 24
+
+	// Scroll up on player bar
+	newModel, _ := m.Update(tea.MouseWheelMsg{
+		X:      50,
+		Y:      playerStartY + 2,
+		Button: tea.MouseWheelUp,
+	})
+	m = newModel.(Model)
+	if m.playerStatus.Volume <= 80 {
+		t.Fatalf("expected volume > 80 after wheel up, got %d", m.playerStatus.Volume)
+	}
+
+	volAfterUp := m.playerStatus.Volume
+	// Scroll down on player bar
+	newModel, _ = m.Update(tea.MouseWheelMsg{
+		X:      50,
+		Y:      playerStartY + 2,
+		Button: tea.MouseWheelDown,
+	})
+	m = newModel.(Model)
+	if m.playerStatus.Volume >= volAfterUp {
+		t.Fatalf("expected volume to decrease after wheel down, got %d", m.playerStatus.Volume)
+	}
+}
+
+func TestMouseSeek_ProgressBar(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+
+	// Set duration on player mock
+	application.Player.Play(library.Track{ID: "t1", Title: "Track", Duration: 200, Path: "/dummy/path.flac"})
+	m.playerStatus = application.Player.GetStatus()
+
+	playerStartY := m.height - 6
+	progressBarY := playerStartY + 3 // 27
+
+	// Progress bar starts at X = 8 (2 + 5 + 1)
+	// progressWidth = 100 - 24 = 76
+	// Middle of bar is X = 8 + 38 = 46
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      46,
+		Y:      progressBarY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	// Middle should seek to ~50% of 200s = ~100s
+	expectedSec := 100.0
+	actualSec := m.playerStatus.Position
+	if math.Abs(actualSec-expectedSec) > 5.0 {
+		t.Fatalf("expected position close to 100s, got %.2fs", actualSec)
+	}
+}
+
+func TestMouseDrag_PreventsAccidentalSeek(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	application.Player.Play(library.Track{ID: "t1", Title: "Track", Duration: 200, Path: "/dummy/path.flac"})
+	m.playerStatus = application.Player.GetStatus()
+
+	playerStartY := m.height - 6
+	progressBarY := playerStartY + 3
+
+	// Start click at 8 (0s)
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      8,
+		Y:      progressBarY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	initPos := m.playerStatus.Position
+
+	// Motion drag to X = 60
+	newModel, _ = m.Update(tea.MouseMotionMsg{
+		X:      60,
+		Y:      progressBarY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	if !m.mouseState.IsDragging {
+		t.Fatalf("expected isDragging true after motion")
+	}
+
+	// Mouse release
+	newModel, _ = m.Update(tea.MouseReleaseMsg{
+		X:      60,
+		Y:      progressBarY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+	if m.mouseState.IsDragging {
+		t.Fatalf("expected isDragging false after release")
+	}
+
+	// Ensure dragging did not perform an uncontrolled jump
+	if m.playerStatus.Position != initPos {
+		t.Fatalf("expected position unchanged by dragging release, got %.2f", m.playerStatus.Position)
+	}
+}
+
+func TestMouse_SidebarCollapsedHitboxes(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.sidebarVisible = false // Collapsed
+	m.artists = []library.Artist{
+		{ID: "1", Name: "Artist 1"},
+		{ID: "2", Name: "Artist 2"},
+	}
+
+	// When sidebar is hidden, content panel starts at X = 0.
+	// Click at X = 5, Y = 3 should select artist 0, NOT a sidebar category!
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      5,
+		Y:      3,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.contentIndex != 0 {
+		t.Fatalf("expected contentIndex 0, got %d", m.contentIndex)
+	}
+	if m.activePanel != PanelContent {
+		t.Fatalf("expected activePanel PanelContent, got %d", m.activePanel)
+	}
+}
+
+func TestMouse_ControlsPlayPauseAndVolumeClick(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	application.Player.Play(library.Track{ID: "t1", Title: "Track", Duration: 200, Path: "/dummy/path.flac"})
+	m.playerStatus = application.Player.GetStatus()
+
+	playerStartY := m.height - 6
+	ctrlY := playerStartY + 2 // Row 26
+
+	// Click on Play/Pause icon (X = 4, Y = 26)
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      4,
+		Y:      ctrlY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.playerStatus.State != player.StatePaused {
+		t.Fatalf("expected player StatePaused after click, got %v", m.playerStatus.State)
+	}
+
+	// Click again to resume
+	newModel, _ = m.Update(tea.MouseClickMsg{
+		X:      4,
+		Y:      ctrlY,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.playerStatus.State != player.StatePlaying {
+		t.Fatalf("expected player StatePlaying after second click, got %v", m.playerStatus.State)
+	}
+}
+
+func TestMouse_CommandAndSearchModesIgnored(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.commandMode = true
+	m.commandBuffer = "rescan"
+
+	// Click anywhere while typing command
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      5,
+		Y:      4,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	// Command mode and buffer must remain intact
+	if !m.commandMode || m.commandBuffer != "rescan" {
+		t.Fatalf("mouse click disrupted command mode: cmdMode=%v buf=%s", m.commandMode, m.commandBuffer)
+	}
+}
+
+func TestMouse_ModalHelpClosedOnClick(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.showHelp = true
+
+	newModel, _ := m.Update(tea.MouseClickMsg{
+		X:      50,
+		Y:      15,
+		Button: tea.MouseLeft,
+	})
+	m = newModel.(Model)
+
+	if m.showHelp {
+		t.Fatalf("expected showHelp false after click")
+	}
+}
+
+func TestMouseHoverTracksWithoutChangingKeyboardSelection(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 60
+	m.height = 20
+	m.activePanel = PanelContent
+	m.activeCategory = CategoryTracks
+	m.contentIndex = 0
+	m.tracks = []library.Track{
+		{ID: "one", Title: "One", IsAvailable: true},
+		{ID: "two", Title: "Two", IsAvailable: true},
+	}
+
+	newModel, _ := m.Update(tea.MouseMotionMsg{X: 30, Y: 4, Button: tea.MouseNone})
+	m = newModel.(Model)
+	if m.mouseState.HoveredType != HitboxContentItem || m.mouseState.HoveredIndex != 1 {
+		t.Fatalf("expected hover on track 1, got type=%v index=%d", m.mouseState.HoveredType, m.mouseState.HoveredIndex)
+	}
+	if m.contentIndex != 0 {
+		t.Fatalf("hover changed keyboard selection to %d", m.contentIndex)
+	}
+
+	newModel, _ = m.Update(tea.MouseMotionMsg{X: 0, Y: 0, Button: tea.MouseNone})
+	m = newModel.(Model)
+	if m.mouseState.HoveredType != HitboxNone {
+		t.Fatal("hover remained active after leaving the track list")
+	}
+}
+
+func TestCompressedHeaderDoesNotShiftMouseRows(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 50
+	m.height = 20
+	m.statusMsg = strings.Repeat("long scan failure ", 20)
+	m.activeCategory = CategoryTracks
+	m.tracks = []library.Track{
+		{ID: "one", Title: "One", IsAvailable: true},
+		{ID: "two", Title: "Two", IsAvailable: true},
+	}
+
+	if got := lipgloss.Width(m.renderHeader()); got > m.width {
+		t.Fatalf("header width %d exceeds terminal width %d", got, m.width)
+	}
+	newModel, _ := m.Update(tea.MouseClickMsg{X: 30, Y: 3, Button: tea.MouseLeft})
+	m = newModel.(Model)
+	if m.contentIndex != 0 {
+		t.Fatalf("click on first rendered track selected index %d", m.contentIndex)
+	}
+}
+
+func TestAlbumTrackHitboxStartsOnFirstRenderedTrack(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 80
+	m.height = 30
+	m.selectedAlbum = &library.Album{ID: "album", Title: "Album", ArtistName: "Artist"}
+	m.tracks = []library.Track{
+		{ID: "one", Title: "One", IsAvailable: true},
+		{ID: "two", Title: "Two", IsAvailable: true},
+	}
+
+	firstTrackY := 5 + m.getAlbumCardHeight()
+	if hit := m.resolveHitbox(40, firstTrackY-1); hit.Type != HitboxNone {
+		t.Fatalf("track header row resolved to type=%v index=%d", hit.Type, hit.Index)
+	}
+	hit := m.resolveHitbox(40, firstTrackY)
+	if hit.Type != HitboxAlbumTrackItem || hit.Index != 0 {
+		t.Fatalf("first rendered album track resolved to type=%v index=%d", hit.Type, hit.Index)
+	}
+	hit = m.resolveHitbox(40, firstTrackY+1)
+	if hit.Type != HitboxAlbumTrackItem || hit.Index != 1 {
+		t.Fatalf("second rendered album track resolved to type=%v index=%d", hit.Type, hit.Index)
+	}
+}
+
+func TestMouseHoverLibraryAndNonTrackContent(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.artists = []library.Artist{{ID: "one", Name: "Artist One"}, {ID: "two", Name: "Artist Two"}}
+
+	newModel, _ := m.Update(tea.MouseMotionMsg{X: 5, Y: 4, Button: tea.MouseNone})
+	m = newModel.(Model)
+	if m.mouseState.HoveredType != HitboxSidebarCategory || m.mouseState.HoveredIndex != 1 {
+		t.Fatalf("expected hover on library category 1, got type=%v index=%d", m.mouseState.HoveredType, m.mouseState.HoveredIndex)
+	}
+
+	newModel, _ = m.Update(tea.MouseMotionMsg{X: 40, Y: 4, Button: tea.MouseNone})
+	m = newModel.(Model)
+	if m.mouseState.HoveredType != HitboxContentItem || m.mouseState.HoveredIndex != 1 {
+		t.Fatalf("expected hover on artist 1, got type=%v index=%d", m.mouseState.HoveredType, m.mouseState.HoveredIndex)
+	}
+}
+
+func TestMouseClickOutsideSearchCommitsAndKeepsResults(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.searchMode = true
+	m.searchQuery = "miles"
+	m.searchResults = []library.SearchResult{{EntityType: "track", Title: "So What"}}
+
+	searchY := m.height - lipgloss.Height(m.renderPlayer()) - lipgloss.Height(m.renderSearchBar())
+	updated, _ := m.Update(tea.MouseClickMsg{X: 20, Y: searchY, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if !m.searchMode {
+		t.Fatal("click inside search bar unexpectedly closed search")
+	}
+
+	updated, _ = m.Update(tea.MouseClickMsg{X: 40, Y: 5, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.searchMode {
+		t.Fatal("click outside search bar did not close search")
+	}
+	if m.searchQuery != "miles" || len(m.searchResults) != 1 {
+		t.Fatalf("outside click cleared search state: query=%q results=%d", m.searchQuery, len(m.searchResults))
+	}
+}

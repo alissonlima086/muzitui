@@ -1,6 +1,9 @@
 # Binaries
 bin/
+dist/
 /music
+/muzic
+/muzitui
 *.exe
 *.dll
 *.so
@@ -16,8 +19,14 @@ go.work.sum
 
 # Environment
 .env
-.env.local
-.env.*.local
+.env.*
+config.env
+config.toml
+secrets.v2
+.aws/
+
+# Extra tools and docs
+/extra/
 
 # Data and SQLite
 data/

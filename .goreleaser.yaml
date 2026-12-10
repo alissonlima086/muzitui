@@ -1,0 +1,103 @@
+version: 2
+
+project_name: muzitui
+
+builds:
+  - id: muzitui
+    main: ./cmd/muzitui
+    binary: muzitui
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - >-
+        -s -w
+        -X main.Version={{.Version}}
+        -X main.Commit={{.Commit}}
+        -X main.BuildDate={{.Date}}
+
+archives:
+  - id: linux-archives
+    ids:
+      - muzitui
+    formats:
+      - tar.gz
+    name_template: "muzitui_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    builds_info:
+      owner: root
+      group: root
+    files:
+      - src: LICENSE
+        dst: LICENSE
+        info:
+          owner: root
+          group: root
+          mode: 0644
+      - src: THIRD_PARTY_NOTICES
+        dst: THIRD_PARTY_NOTICES
+        info:
+          owner: root
+          group: root
+          mode: 0644
+      - src: config.example.toml
+        dst: config.example.toml
+        info:
+          owner: root
+          group: root
+          mode: 0644
+
+nfpms:
+  - id: linux-packages
+    ids:
+      - muzitui
+    package_name: muzitui
+    vendor: MuziTUI
+    maintainer: MuziTUI maintainers <maintainers@example.com>
+    description: Local terminal music player powered by mpv
+    license: MIT
+    formats:
+      - deb
+      - rpm
+    dependencies:
+      - mpv
+      - kitty
+    bindir: /usr/bin
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/muzitui/copyright
+        packager: deb
+      - src: LICENSE
+        dst: /usr/share/licenses/muzitui/LICENSE
+        type: license
+        packager: rpm
+      - src: THIRD_PARTY_NOTICES
+        dst: /usr/share/doc/muzitui/THIRD_PARTY_NOTICES
+        packager: deb
+      - src: THIRD_PARTY_NOTICES
+        dst: /usr/share/licenses/muzitui/THIRD_PARTY_NOTICES
+        type: license
+        packager: rpm
+    file_name_template: "muzitui_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  draft: false
+  prerelease: auto
+  name_template: "MuziTUI {{ .Tag }}"

@@ -66,6 +66,11 @@ var (
 			Foreground(ColorText).
 			Padding(0, 1)
 
+	HoveredItemStyle = lipgloss.NewStyle().
+				Foreground(ColorText).
+				Background(ColorBorder).
+				Padding(0, 1)
+
 	PlayingItemStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(ColorSuccess).
@@ -82,8 +87,8 @@ var (
 				Foreground(ColorSuccess)
 
 	PlayerPausedTag = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(ColorWarning)
+			Bold(true).
+			Foreground(ColorWarning)
 
 	PlayerStoppedTag = lipgloss.NewStyle().
 				Foreground(ColorMuted)
@@ -93,6 +98,10 @@ var (
 
 	ProgressBarEmpty = lipgloss.NewStyle().
 				Foreground(ColorMuted)
+
+	LyricStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(ColorSecondary)
 
 	// Modals & Floating Bars
 	CommandBarStyle = lipgloss.NewStyle().

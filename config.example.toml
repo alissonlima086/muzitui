@@ -1,0 +1,31 @@
+version = 1
+
+[library]
+music_dirs = ["/path/to/music"]
+scan_on_startup = true
+database_path = "/path/to/data/music.db"
+
+[player]
+mpv_path = "mpv"
+default_volume = 80
+mpris_enabled = true
+
+[interface]
+language = "pt"
+lyrics_offset_ms = 300
+no_color = false
+
+[interface.shortcuts]
+play_pause = "p"
+favorite = "f"
+add_queue = "a"
+next = "n"
+previous = "N"
+
+[listenbrainz]
+enabled = false
+api_url = "https://api.listenbrainz.org"
+token_configured = false
+keyring_cache = true
+
+# O token nunca pertence a este arquivo. Cadastre-o pela tela de configurações (cofre secrets.v2 protegido por senha e vinculado à origem da API).
