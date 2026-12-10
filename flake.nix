@@ -9,8 +9,25 @@
       supportedSystems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = lib.genAttrs supportedSystems;
       pkgsFor = system: import nixpkgs { inherit system; };
+      release = builtins.fromJSON (builtins.readFile ./nix/release.json);
+      releaseArch = {
+        x86_64-linux = "amd64";
+        aarch64-linux = "arm64";
+      };
 
-      packageFor = system:
+      packageMeta = {
+        description = "Local terminal music player powered by mpv";
+        license = lib.licenses.mit;
+        mainProgram = "muzitui";
+        platforms = supportedSystems;
+      };
+
+      wrapMuzitui = pkgs: ''
+        wrapProgram $out/bin/muzitui \
+          --suffix PATH : ${lib.makeBinPath [ pkgs.mpv ]}
+      '';
+
+      sourcePackageFor = system:
         let
           pkgs = pkgsFor system;
           version = "unstable-${self.lastModifiedDate or "unknown"}";
@@ -29,17 +46,39 @@
             "-X main.BuildDate=nix"
           ];
           postInstall = ''
-            wrapProgram $out/bin/muzitui \
-              --suffix PATH : ${lib.makeBinPath [ pkgs.mpv ]}
+            ${wrapMuzitui pkgs}
             install -Dm644 -t "$out/share/licenses/muzitui" LICENSE THIRD_PARTY_NOTICES
           '';
-          meta = {
-            description = "Local terminal music player powered by mpv";
-            license = lib.licenses.mit;
-            mainProgram = "muzitui";
-            platforms = supportedSystems;
-          };
+          meta = packageMeta;
         };
+
+      releasePackageFor = system:
+        let
+          pkgs = pkgsFor system;
+          archive = "muzitui_${release.version}_linux_${releaseArch.${system}}.tar.gz";
+        in pkgs.stdenvNoCC.mkDerivation {
+          pname = "muzitui";
+          inherit (release) version;
+          src = pkgs.fetchurl {
+            url = "https://github.com/alissonlima086/muzitui/releases/download/v${release.version}/${archive}";
+            hash = release.hashes.${system};
+          };
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontUnpack = true;
+          dontBuild = true;
+          installPhase = ''
+            runHook preInstall
+            tar -xzf "$src" muzitui LICENSE THIRD_PARTY_NOTICES
+            install -Dm755 muzitui "$out/bin/muzitui"
+            install -Dm644 -t "$out/share/licenses/muzitui" LICENSE THIRD_PARTY_NOTICES
+            runHook postInstall
+          '';
+          postFixup = wrapMuzitui pkgs;
+          meta = packageMeta;
+        };
+
+      packageFor = system:
+        if release.version == null then sourcePackageFor system else releasePackageFor system;
 
       nixosModule = { config, lib, pkgs, ... }:
         let cfg = config.programs.muzitui;
@@ -61,6 +100,7 @@
       packages = forAllSystems (system: {
         default = packageFor system;
         muzitui = packageFor system;
+        from-source = sourcePackageFor system;
       });
 
       apps = forAllSystems (system: {

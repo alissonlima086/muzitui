@@ -63,3 +63,66 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Nix package to the published release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              print(f"Skipping the Nix package update for {tag}")
+              raise SystemExit(0)
+          version = tag[1:]
+
+          checksums = {}
+          for line in Path("dist/checksums.txt").read_text().splitlines():
+              digest, filename = line.split(maxsplit=1)
+              checksums[filename] = digest
+          manifest = {"version": version, "hashes": {}}
+          for system, arch in (("x86_64-linux", "amd64"), ("aarch64-linux", "arm64")):
+              name = f"muzitui_{version}_linux_{arch}.tar.gz"
+              digest = checksums[name]
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 for {name}")
+              manifest["hashes"][system] = "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode()
+
+          url = os.environ["GITHUB_API_URL"] + f"/repos/{os.environ['GITHUB_REPOSITORY']}/contents/nix/release.json"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          for attempt in range(3):
+              with urlopen(Request(url + "?ref=main", headers=headers), timeout=30) as response:
+                  file = json.load(response)
+              current = json.loads(base64.b64decode(file["content"]))
+              if current == manifest:
+                  print(f"Nix package already points to {tag}")
+                  break
+              if current["version"] is not None:
+                  if current["version"] == version:
+                      raise SystemExit(f"Nix package already pins different hashes for {tag}")
+                  if tuple(map(int, current["version"].split("."))) > tuple(map(int, version.split("."))):
+                      print(f"Nix package already points to a newer release than {tag}")
+                      break
+
+              content = base64.b64encode((json.dumps(manifest, indent=2) + "\n").encode()).decode()
+              payload = {"branch": "main", "message": f"Update Nix package to {tag}", "sha": file["sha"], "content": content}
+              try:
+                  request = Request(url, json.dumps(payload).encode(), headers | {"Content-Type": "application/json"}, method="PUT")
+                  with urlopen(request, timeout=30) as response:
+                      print(f"Pinned {tag} in {json.load(response)['commit']['sha']}")
+                  break
+              except HTTPError as error:
+                  if error.code != 409 or attempt == 2:
+                      raise
+          PY
