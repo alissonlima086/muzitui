@@ -919,6 +919,7 @@ func TestMouseHitbox_CompressedScreenOpenAlbumMatchesRenderedRows(t *testing.T) 
 
 			application := setupTestApp(t)
 			defer application.Close()
+			i18n.SetLocale("pt")
 
 			longArtist := &library.Artist{
 				ID:   "art-long",

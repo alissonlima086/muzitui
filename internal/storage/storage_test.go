@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"music/internal/library"
 )
@@ -880,5 +881,62 @@ func TestApplyScanBatchAfterConsolidateArtistsPreservesLegacyAlbumID(t *testing.
 	}
 	if art.AlbumCount != 1 || art.TrackCount != 2 {
 		t.Fatalf("unexpected artist counts after FinalizeScan: album_count=%d track_count=%d", art.AlbumCount, art.TrackCount)
+	}
+}
+
+func TestMarkScrobbleFailureRespectsBackoffRegardlessOfTimezone(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "scrobble_tz.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	entry := &library.ScrobbleEntry{
+		ID:         "scrobble-tz-1",
+		TrackID:    "track-tz-1",
+		TrackTitle: "TZ Song",
+		ArtistName: "TZ Artist",
+		AlbumTitle: "TZ Album",
+		Duration:   180,
+		ListenedAt: 1700000000,
+		Status:     library.ScrobbleStatusPending,
+	}
+	if err := s.EnqueueScrobble(entry); err != nil {
+		t.Fatalf("EnqueueScrobble failed: %v", err)
+	}
+	if err := s.MarkScrobbleSubmitting(entry.ID); err != nil {
+		t.Fatalf("MarkScrobbleSubmitting failed: %v", err)
+	}
+
+	// Future retry timestamp in a negative UTC offset (e.g. -03:00) must still be
+	// normalized to UTC so GetPendingScrobbles respects the backoff window.
+	brt := time.FixedZone("BRT", -3*3600)
+	futureBRT := time.Now().In(brt).Add(10 * time.Minute)
+	if err := s.MarkScrobbleFailure(entry.ID, "transient", "network timeout", futureBRT, false); err != nil {
+		t.Fatalf("MarkScrobbleFailure (future) failed: %v", err)
+	}
+	pending, err := s.GetPendingScrobbles(10)
+	if err != nil {
+		t.Fatalf("GetPendingScrobbles failed: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending scrobbles during future BRT backoff, got %d", len(pending))
+	}
+
+	// Past retry timestamp in a positive UTC offset (e.g. +09:00) must be eligible immediately.
+	if _, err := s.db.Exec(`UPDATE scrobble_queue SET status = 'submitting' WHERE id = ?`, entry.ID); err != nil {
+		t.Fatalf("reset status to submitting failed: %v", err)
+	}
+	jst := time.FixedZone("JST", 9*3600)
+	pastJST := time.Now().In(jst).Add(-10 * time.Second)
+	if err := s.MarkScrobbleFailure(entry.ID, "transient", "network timeout", pastJST, false); err != nil {
+		t.Fatalf("MarkScrobbleFailure (past) failed: %v", err)
+	}
+	pending, err = s.GetPendingScrobbles(10)
+	if err != nil {
+		t.Fatalf("GetPendingScrobbles failed: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != entry.ID {
+		t.Fatalf("expected 1 eligible scrobble after past JST retry time, got %+v", pending)
 	}
 }

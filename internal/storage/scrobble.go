@@ -12,15 +12,14 @@ func (s *Storage) EnqueueScrobble(entry *library.ScrobbleEntry) error {
 	if entry.ID == "" {
 		entry.ID = hashID("scrobble", entry.TrackID, fmt.Sprintf("%d", entry.ListenedAt))
 	}
-	now := time.Now()
 	_, err := s.db.Exec(`
 		INSERT INTO scrobble_queue (
 			id, track_id, track_title, artist_name, album_title, duration,
 			mb_track_id, mb_artist_id, mb_album_id, listened_at, status, retry_count, last_error, updated_at, session_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
 	`, entry.ID, entry.TrackID, entry.TrackTitle, entry.ArtistName, entry.AlbumTitle, entry.Duration,
 		entry.MusicBrainzTrackID, entry.MusicBrainzArtistID, entry.MusicBrainzAlbumID, entry.ListenedAt,
-		string(entry.Status), entry.RetryCount, entry.LastError, now, nullableString(entry.SessionID))
+		string(entry.Status), entry.RetryCount, entry.LastError, nullableString(entry.SessionID))
 	return err
 }
 
@@ -91,11 +90,12 @@ func (s *Storage) MarkScrobbleFailure(id string, kind string, lastErr string, ne
 	if permanent {
 		status = library.ScrobbleStatusPermanent
 	}
+	nextAttemptUTC := nextAttempt.UTC().Format(time.DateTime)
 	_, err := s.db.Exec(`
 		UPDATE scrobble_queue SET status = ?, last_error = ?, error_kind = ?,
 			retry_count = retry_count + 1, next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND status = 'submitting'
-	`, string(status), lastErr, kind, nextAttempt, id)
+	`, string(status), lastErr, kind, nextAttemptUTC, id)
 	return err
 }
 

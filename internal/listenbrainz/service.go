@@ -349,6 +349,9 @@ func (s *Service) Sync() {
 	totalSynced := 0
 
 	for totalSynced < maxSyncPerRun {
+		if s.ctx.Err() != nil {
+			break
+		}
 		pending, err := s.storage.GetPendingScrobbles(batchSize)
 		if err != nil || len(pending) == 0 {
 			break
@@ -356,6 +359,9 @@ func (s *Service) Sync() {
 
 		batchHadErrors := false
 		for _, entry := range pending {
+			if s.ctx.Err() != nil {
+				break
+			}
 			if store, ok := s.storage.(retryStorage); ok {
 				if err := store.MarkScrobbleSubmitting(entry.ID); err != nil {
 					s.recordDiagnostic("error", "queue_claim_failed", err.Error())
@@ -410,7 +416,7 @@ func (s *Service) Sync() {
 			totalSynced++
 		}
 
-		if batchHadErrors || len(pending) < batchSize {
+		if s.ctx.Err() != nil || batchHadErrors || len(pending) < batchSize {
 			break
 		}
 	}

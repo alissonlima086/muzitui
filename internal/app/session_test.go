@@ -426,6 +426,10 @@ func TestSaveSettingsMidTrackPreservesSessionAndPreventsDuplicateScrobble(t *tes
 	if !application.IsCurrentTrackScrobbled() {
 		t.Fatal("expected track to be scrobbled at 60s/100s")
 	}
+	waitForCondition(t, "initial scrobble submitted before SaveSettings", func() bool {
+		svc := application.listenBrainzService()
+		return singleSubmissions.Load() == 1 && svc != nil && !svc.Diagnostics().LastListen.IsZero()
+	})
 
 	// Save unrelated settings mid-track.
 	next := *application.SettingsSnapshot()

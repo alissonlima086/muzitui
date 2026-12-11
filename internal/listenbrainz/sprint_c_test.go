@@ -3,6 +3,7 @@ package listenbrainz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -230,5 +231,74 @@ func TestValidateTokenResponseSize(t *testing.T) {
 		} else if err == nil {
 			t.Fatal("accepted validation body over the byte limit")
 		}
+	}
+}
+
+func TestSyncExitsPromptlyOnCanceledContextWithFullBatch(t *testing.T) {
+	store := newMockStorage()
+	for i := range 30 {
+		if err := store.EnqueueScrobble(&library.ScrobbleEntry{
+			ID:         fmt.Sprintf("scrobble-%02d", i),
+			TrackID:    fmt.Sprintf("track-%02d", i),
+			TrackTitle: fmt.Sprintf("Song %02d", i),
+			ArtistName: "Artist",
+			ListenedAt: int64(1700000000 + i),
+			Status:     library.ScrobbleStatusPending,
+		}); err != nil {
+			t.Fatalf("EnqueueScrobble %d failed: %v", i, err)
+		}
+	}
+
+	var svc *Service
+	sent := 0
+	client := NewClient("http://localhost", "token")
+	client.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sent++
+		// Cancel the service context right after the first listen succeeds (mid-batch,
+		// with batchSize=25 and batchHadErrors=false). Sync must break out of BOTH loops.
+		if sent == 1 && svc != nil {
+			svc.cancel()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+		}, nil
+	})}
+
+	svc = NewService(client, store, true)
+	defer svc.Close()
+
+	done := make(chan struct{})
+	go func() {
+		svc.Sync()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync livelocked after context cancellation on full batch")
+	}
+
+	if sent != 1 {
+		t.Fatalf("expected Sync to stop immediately after 1 sent item on cancel, got %d", sent)
+	}
+
+	// A second Sync call with an already-canceled context must return immediately with 0 new sends.
+	done2 := make(chan struct{})
+	go func() {
+		svc.Sync()
+		close(done2)
+	}()
+
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync livelocked with already-canceled context on full batch")
+	}
+
+	if sent != 1 {
+		t.Fatalf("expected 0 additional sends on canceled context, total sent=%d", sent)
 	}
 }

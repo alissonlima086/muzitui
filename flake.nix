@@ -137,7 +137,7 @@
         let pkgs = pkgsFor system;
         in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ go gopls mpv sqlite ];
+            packages = with pkgs; [ gh go gopls mpv sqlite ];
           };
         });
     };

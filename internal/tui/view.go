@@ -150,19 +150,20 @@ func (m Model) renderSidebar(width, height int) string {
 	var lines []string
 	lines = append(lines, SubtitleStyle.Render(truncateToWidth(m.i18n.LibraryHeader, max(1, width-4))))
 
+	maxNameW := max(1, width-8)
 	for i, name := range CategoryNames() {
 		prefix := "  "
-		lineText := name
+		lineText := truncateToWidth(name, maxNameW)
 		if i == m.sidebarIndex && m.activePanel == PanelSidebar {
 			prefix = "▶ "
-			lines = append(lines, SidebarCategoryActive.Render(prefix+truncateString(lineText, width-6)))
+			lines = append(lines, SidebarCategoryActive.Render(prefix+lineText))
 		} else if LibraryCategory(i) == m.activeCategory {
 			prefix = "• "
-			lines = append(lines, SelectedItemStyle.Render(prefix+truncateString(lineText, width-6)))
+			lines = append(lines, SelectedItemStyle.Render(prefix+lineText))
 		} else if m.mouseState.HoveredType == HitboxSidebarCategory && m.mouseState.HoveredIndex == i {
-			lines = append(lines, HoveredItemStyle.Render(prefix+truncateString(lineText, width-6)))
+			lines = append(lines, HoveredItemStyle.Render(prefix+lineText))
 		} else {
-			lines = append(lines, SidebarCategoryNormal.Render(prefix+truncateString(lineText, width-6)))
+			lines = append(lines, SidebarCategoryNormal.Render(prefix+lineText))
 		}
 	}
 
