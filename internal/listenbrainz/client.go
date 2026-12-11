@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,6 +18,7 @@ import (
 	"unicode"
 
 	"music/internal/library"
+	"music/internal/secrets"
 )
 
 const maxValidationResponseBytes = 64 << 10
@@ -130,12 +130,15 @@ func (c *Client) ValidateToken(ctx context.Context) (string, bool, error) {
 }
 
 func (c *Client) verifyAuthorizedEndpoint() error {
-	origin, err := normalizeEndpointOrigin(c.baseURL)
+	origin, err := secrets.NormalizeListenBrainzOrigin(c.baseURL)
 	if err != nil {
-		return err
+		if errors.Is(err, secrets.ErrHTTPSRequired) {
+			return fmt.Errorf("endpoint ListenBrainz deve usar HTTPS: %w", err)
+		}
+		return fmt.Errorf("endpoint ListenBrainz inválido: %w", err)
 	}
 	if c.authorizedOrigin != "" {
-		approved, err := normalizeEndpointOrigin(c.authorizedOrigin)
+		approved, err := secrets.NormalizeListenBrainzOrigin(c.authorizedOrigin)
 		if err != nil || origin != approved {
 			return &APIError{
 				Operation: "origin check",
@@ -145,34 +148,6 @@ func (c *Client) verifyAuthorizedEndpoint() error {
 		}
 	}
 	return nil
-}
-
-func normalizeEndpointOrigin(rawURL string) (string, error) {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Host == "" || parsed.User != nil {
-		return "", fmt.Errorf("endpoint ListenBrainz inválido")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(parsed.Hostname())
-	if host == "" {
-		return "", fmt.Errorf("endpoint ListenBrainz inválido")
-	}
-	if scheme != "https" {
-		if !(scheme == "http" && (host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()))) {
-			return "", fmt.Errorf("endpoint ListenBrainz deve usar HTTPS")
-		}
-	}
-	port := parsed.Port()
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		port = ""
-	}
-	authority := host
-	if port != "" {
-		authority = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		authority = "[" + host + "]"
-	}
-	return scheme + "://" + authority, nil
 }
 
 func sanitizeUsername(raw string) string {

@@ -205,11 +205,11 @@ func (m *Model) ExecuteCommand(cmdStr string) tea.Cmd {
 			sub := strings.ToLower(parts[1])
 			switch sub {
 			case "status":
-				if m.app.ListenBrainz == nil {
+				diagnostic, ok := m.app.ListenBrainzDiagnostics()
+				if !ok {
 					m.notify(m.i18n.ListenBrainzUnavailable)
 					return nil
 				}
-				diagnostic := m.app.ListenBrainz.Diagnostics()
 				state := m.i18n.LBStateOffline
 				switch diagnostic.State {
 				case "disabled":
@@ -229,15 +229,18 @@ func (m *Model) ExecuteCommand(cmdStr string) tea.Cmd {
 				m.notify(fmt.Sprintf(m.i18n.ListenBrainzStatus, state, diagnostic.Pending))
 				return nil
 			case "sync":
-				m.statusMsg = m.i18n.ListenBrainzSync
-				m.app.ListenBrainz.SyncAsync()
-				return nil
-			case "retry":
-				if m.app.ListenBrainz == nil {
+				if !m.app.SyncListenBrainz() {
 					m.notify(m.i18n.ListenBrainzUnavailable)
 					return nil
 				}
-				count, err := m.app.ListenBrainz.RetryFailed()
+				m.statusMsg = m.i18n.ListenBrainzSync
+				return nil
+			case "retry":
+				count, ok, err := m.app.RetryFailedScrobbles()
+				if !ok {
+					m.notify(m.i18n.ListenBrainzUnavailable)
+					return nil
+				}
 				if err != nil {
 					m.notify(fmt.Sprintf(m.i18n.OperationError, err))
 				} else if count == 0 {

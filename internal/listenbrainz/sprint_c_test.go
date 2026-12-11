@@ -40,46 +40,6 @@ func TestResponseErrorClassifiesRetryAfterAndPermanentFailures(t *testing.T) {
 	}
 }
 
-type sessionMockStorage struct {
-	*mockStorage
-	sessions []library.PlaybackSession
-}
-
-func (m *sessionMockStorage) RecordPlaybackSession(session library.PlaybackSession) error {
-	m.sessions = append(m.sessions, session)
-	return nil
-}
-
-func TestHistoryAndScrobbleSharePlaybackSession(t *testing.T) {
-	store := &sessionMockStorage{mockStorage: newMockStorage()}
-	client := NewClient("http://localhost", "token")
-	client.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
-	})}
-	service := NewService(client, store, true)
-	defer service.Close()
-	track := &library.Track{ID: "track", Title: "Song", Duration: 60}
-	service.OnTrackStarted(track)
-	for position := 0.5; position <= 31; position += 0.5 {
-		service.OnPositionUpdate(position, true)
-	}
-	service.OnTrackEnded(track, 31, 60, "skip")
-
-	if len(store.sessions) != 1 {
-		t.Fatalf("sessions = %d", len(store.sessions))
-	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if len(store.scrobbles) != 1 {
-		t.Fatalf("scrobbles = %d", len(store.scrobbles))
-	}
-	for _, entry := range store.scrobbles {
-		if entry.SessionID == "" || entry.SessionID != store.sessions[0].ID {
-			t.Fatalf("scrobble session %q, history session %q", entry.SessionID, store.sessions[0].ID)
-		}
-	}
-}
-
 func TestValidateTransitionsOfflineThenOnline(t *testing.T) {
 	attempt := 0
 	client := NewClient("http://localhost", "token")
@@ -165,8 +125,8 @@ func TestClientRedactsTokenInTransportErrors(t *testing.T) {
 	}
 }
 
-func TestLockedServiceRecordsHistoryWithoutEnqueuingScrobbles(t *testing.T) {
-	store := &sessionMockStorage{mockStorage: newMockStorage()}
+func TestLockedServiceReportsLockedWithoutEnqueuingScrobbles(t *testing.T) {
+	store := newMockStorage()
 	svc := NewLockedService(store)
 	defer svc.Close()
 
@@ -177,15 +137,18 @@ func TestLockedServiceRecordsHistoryWithoutEnqueuingScrobbles(t *testing.T) {
 		t.Fatalf("unexpected locked status: %q", svc.Status())
 	}
 
-	track := &library.Track{ID: "t-lock", Title: "Locked Song", Duration: 60}
-	svc.OnTrackStarted(track)
-	for pos := 0.5; pos <= 35.0; pos += 0.5 {
-		svc.OnPositionUpdate(pos, true)
+	entry := &library.ScrobbleEntry{
+		TrackID:    "t-lock",
+		TrackTitle: "Locked Song",
+		ArtistName: "Artist",
+		Duration:   60,
+		ListenedAt: 1700000000,
+		Status:     library.ScrobbleStatusPending,
+		SessionID:  "locked-session-1",
 	}
-	svc.OnTrackEnded(track, 35.0, 60.0, "eof")
-
-	if len(store.sessions) != 1 {
-		t.Fatalf("expected local playback history session to be recorded, got %d", len(store.sessions))
+	enqueued, err := svc.EnqueueScrobble(entry)
+	if err != nil || enqueued {
+		t.Fatalf("expected locked service EnqueueScrobble to return (false, nil), got (%v, %v)", enqueued, err)
 	}
 	if count, _ := store.GetPendingScrobblesCount(); count != 0 {
 		t.Fatalf("expected 0 scrobbles queued while locked, got %d", count)

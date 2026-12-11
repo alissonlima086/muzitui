@@ -630,3 +630,134 @@ func TestCoverManager_LRUBound(t *testing.T) {
 		}
 	}
 }
+
+func TestCoverManager_CancelDebouncedLoadClearsLoadingState(t *testing.T) {
+	t.Setenv("KITTY_WINDOW_ID", "1")
+	tmpDir := t.TempDir()
+	coverFile := createTestImage(t, tmpDir, "debounce_cancel.jpg", true)
+
+	for _, tc := range []struct {
+		name   string
+		cancel func(cm *CoverManager)
+	}{
+		{name: "ClearCmd", cancel: func(cm *CoverManager) { _ = cm.ClearCmd() }},
+		{name: "ForceClearCmd", cancel: func(cm *CoverManager) { _ = cm.ForceClearCmd() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := NewCoverManager(t.TempDir())
+			cmd := cm.DebouncedLoadCoverCmd(coverFile, 5, 28, 20, 10, 60*time.Millisecond)
+			if cmd == nil {
+				t.Fatalf("expected non-nil debounced load cmd")
+			}
+			if !cm.IsLoading() {
+				t.Fatalf("expected IsLoading() == true immediately after scheduling")
+			}
+
+			msgCh := make(chan tea.Msg, 1)
+			go func() {
+				msgCh <- cmd()
+			}()
+
+			// Cancel during the debounce window; IsLoading must clear immediately.
+			tc.cancel(cm)
+			if cm.IsLoading() {
+				t.Fatalf("expected IsLoading() == false immediately after %s", tc.name)
+			}
+
+			msg := <-msgCh
+			if msg != nil {
+				t.Fatalf("expected obsolete debounced load to return nil, got %T", msg)
+			}
+			if cm.IsLoading() {
+				t.Fatalf("expected IsLoading() == false after canceled debounced goroutine exits")
+			}
+		})
+	}
+}
+
+func TestTuiModelCover_NotificationsModalBlocksCoverAndRestoresOnClose(t *testing.T) {
+	t.Setenv("KITTY_WINDOW_ID", "1")
+
+	application := setupTestApp(t)
+	defer application.Close()
+
+	model := New(application)
+	model.width = 100
+	model.height = 30
+
+	tmpDir := t.TempDir()
+	coverFile := createTestImage(t, tmpDir, "notif_cover.jpg", true)
+	album := &library.Album{
+		ID:           "alb-notif",
+		Title:        "Notifications Modal Test",
+		ArtistName:   "Tester",
+		Year:         2026,
+		TrackCount:   5,
+		Duration:     900,
+		CoverArtPath: coverFile,
+	}
+
+	model.activePanel = PanelContent
+	model.selectedAlbum = album
+	model.showNotifications = true
+
+	// 1. WindowSizeMsg while showNotifications is open must force-clear and not load cover.
+	updated, resizeCmd := model.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
+	m := updated.(Model)
+	if resizeCmd == nil {
+		t.Fatalf("expected ForceClearCmd on WindowSizeMsg with showNotifications open")
+	}
+	if raw, ok := resizeCmd().(tea.RawMsg); !ok || !strings.Contains(fmt.Sprint(raw.Msg), "d=I,i=10") {
+		t.Fatalf("expected Kitty clear sequence on WindowSizeMsg with notifications open")
+	}
+	if m.coverManager.IsDisplayed() || m.coverManager.IsLoading() {
+		t.Fatalf("cover must not be displayed or loading while showNotifications is open")
+	}
+
+	// 2. Late CoverLoadedMsg while showNotifications is open must be blocked and force-cleared.
+	loaded := CoverLoadedMsg{
+		Generation:     m.coverManager.Generation(),
+		SourcePath:     coverFile,
+		EscapeSequence: "should-not-render",
+		Row:            5,
+		Col:            28,
+		Cols:           20,
+		Rows:           10,
+	}
+	updated, loadedCmd := m.Update(loaded)
+	m = updated.(Model)
+	if loadedCmd == nil {
+		t.Fatalf("expected ForceClearCmd on CoverLoadedMsg with showNotifications open")
+	}
+	if raw, ok := loadedCmd().(tea.RawMsg); !ok || !strings.Contains(fmt.Sprint(raw.Msg), "d=I,i=10") {
+		t.Fatalf("expected Kitty clear sequence instead of cover sequence while notifications open")
+	}
+	if m.coverManager.IsDisplayed() {
+		t.Fatalf("cover must remain undisplayed while showNotifications is open")
+	}
+
+	// 3. TickMsg self-healing must NOT trigger cover reload while showNotifications is open.
+	updated, _ = m.Update(TickMsg(time.Now()))
+	m = updated.(Model)
+	if m.coverManager.IsDisplayed() || m.coverManager.IsLoading() {
+		t.Fatalf("TickMsg self-healing must not reload cover while showNotifications is open")
+	}
+
+	// 4. Closing showNotifications via keyboard must reload the album cover.
+	updated, closeCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = updated.(Model)
+	if m.showNotifications {
+		t.Fatalf("expected showNotifications to close on Esc")
+	}
+	if closeCmd == nil {
+		t.Fatalf("expected cover reload cmd when closing showNotifications with selectedAlbum != nil")
+	}
+	msg := closeCmd()
+	reloadedMsg, ok := msg.(CoverLoadedMsg)
+	if !ok {
+		t.Fatalf("expected CoverLoadedMsg from keyboard close of notifications, got %T", msg)
+	}
+	if reloadedMsg.SourcePath != coverFile {
+		t.Fatalf("expected reloaded cover path %q, got %q", coverFile, reloadedMsg.SourcePath)
+	}
+}

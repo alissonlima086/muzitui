@@ -1,16 +1,26 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"music/internal/app"
+	"music/internal/config"
+	"music/internal/i18n"
 	"music/internal/library"
 	"music/internal/player"
+	"music/internal/secrets"
 )
 
 func TestMouseClick_SidebarCategories(t *testing.T) {
@@ -675,5 +685,358 @@ func TestMouseClickOutsideSearchCommitsAndKeepsResults(t *testing.T) {
 	}
 	if m.searchQuery != "miles" || len(m.searchResults) != 1 {
 		t.Fatalf("outside click cleared search state: query=%q results=%d", m.searchQuery, len(m.searchResults))
+	}
+}
+
+func TestMouseClick_VolumeWithRepeatAndScrobbledIndicator(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/1/validate-token":
+			_, _ = w.Write([]byte(`{"valid":true,"user_name":"listener"}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}
+	}))
+	defer server.Close()
+
+	tmp := t.TempDir()
+	configPath := filepath.Join(tmp, "config.toml")
+	vaultPath := filepath.Join(tmp, "secrets.v2")
+	settings := &config.FileConfig{
+		Library:      config.LibrarySettings{MusicDirs: []string{tmp}, DatabasePath: filepath.Join(tmp, "music.db")},
+		Player:       config.PlayerSettings{MpvPath: "missing-mpv", DefaultVolume: 50},
+		Interface:    config.InterfaceSettings{Language: "en"},
+		ListenBrainz: config.ListenSettings{Enabled: true, APIURL: server.URL, TokenConfigured: true},
+	}
+	if err := config.NewRepository(configPath).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := secrets.EncodeListenBrainzCredential("vol-click-token", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.NewVault(vaultPath, nil).SetWithPassphrase(context.Background(), secrets.ListenBrainzTokenName, payload, []byte("vol-click-pass")); err != nil {
+		t.Fatal(err)
+	}
+
+	application, err := app.NewApp(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close()
+	application.Player.EnableMockForTests()
+	if err := application.UnlockVault(context.Background(), []byte("vol-click-pass")); err != nil {
+		t.Fatalf("UnlockVault failed: %v", err)
+	}
+
+	track := library.Track{ID: "t-scrob", Title: "Scrobbled Song", ArtistName: "Artist", AlbumTitle: "Album", Duration: 120, IsAvailable: true}
+	application.Player.SetRepeat(player.RepeatOne)
+	application.PlayTrack(track)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(application.GetStatusMsg(), track.Title) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !strings.Contains(application.GetStatusMsg(), track.Title) {
+		t.Fatalf("expected track start callback to run, status=%q", application.GetStatusMsg())
+	}
+
+	for range 125 {
+		application.Player.TickMock(0.5)
+		application.UpdatePlayerTick()
+		if application.IsCurrentTrackScrobbled() {
+			break
+		}
+	}
+	if !application.IsCurrentTrackScrobbled() {
+		t.Fatal("expected track to be scrobbled for [LB ✓] volume hitbox test")
+	}
+
+	for _, mode := range []player.RepeatMode{player.RepeatOne, player.RepeatAll} {
+		application.Player.SetRepeat(mode)
+		application.Player.SetVolume(50)
+
+		m := New(application)
+		m.width = 120
+		m.height = 30
+		m.showUnlock = false
+		m.playerStatus = application.Player.GetStatus()
+
+		viewLines := strings.Split(m.View().Content, "\n")
+		ctrlY := m.height - 6 + 2
+		plainLine := ansi.Strip(viewLines[ctrlY])
+		if !strings.Contains(plainLine, "[LB ✓]") {
+			t.Fatalf("mode %s: expected [LB ✓] in player line: %q", mode, plainLine)
+		}
+
+		volTag, _ := playerMetaRight(m.playerStatus, m.i18n, true)
+		byteIdx := strings.Index(plainLine, volTag)
+		if byteIdx < 0 {
+			t.Fatalf("mode %s: volume tag %q not found in rendered player line: %q", mode, volTag, plainLine)
+		}
+		volStartX := lipgloss.Width(plainLine[:byteIdx])
+		volW := lipgloss.Width(volTag)
+
+		// Click left half of rendered volume tag -> VolumeDown (50 -> 45)
+		updated, _ := m.Update(tea.MouseClickMsg{X: volStartX + 1, Y: ctrlY, Button: tea.MouseLeft})
+		m = updated.(Model)
+		if m.playerStatus.Volume != 45 {
+			t.Fatalf("mode %s: left volume click at X=%d did not decrease volume: got %d (line: %q)", mode, volStartX+1, m.playerStatus.Volume, plainLine)
+		}
+
+		// Click right half of rendered volume tag -> VolumeUp (45 -> 50)
+		updated, _ = m.Update(tea.MouseClickMsg{X: volStartX + volW - 1, Y: ctrlY, Button: tea.MouseLeft})
+		m = updated.(Model)
+		if m.playerStatus.Volume != 50 {
+			t.Fatalf("mode %s: right volume click at X=%d did not increase volume: got %d", mode, volStartX+volW-1, m.playerStatus.Volume)
+		}
+	}
+}
+
+func TestMouse_NotificationsModalBlocksClickAndWheel(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+
+	m := New(application)
+	m.width = 100
+	m.height = 30
+	m.activeCategory = CategoryArtists
+	m.sidebarIndex = 0
+	m.contentIndex = 0
+	m.artists = make([]library.Artist, 10)
+	for i := range m.artists {
+		m.artists[i] = library.Artist{ID: fmt.Sprintf("a-%d", i), Name: fmt.Sprintf("Artist %d", i)}
+	}
+	application.Player.SetVolume(70)
+	m.playerStatus = application.Player.GetStatus()
+	m.showNotifications = true
+
+	// Wheel over content panel and player bar must be blocked.
+	updated, _ := m.Update(tea.MouseWheelMsg{X: 40, Y: 5, Button: tea.MouseWheelDown})
+	m = updated.(Model)
+	if m.contentIndex != 0 || !m.showNotifications {
+		t.Fatalf("wheel leaked through notifications modal: contentIndex=%d showNotifications=%v", m.contentIndex, m.showNotifications)
+	}
+	updated, _ = m.Update(tea.MouseWheelMsg{X: 50, Y: m.height - 4, Button: tea.MouseWheelUp})
+	m = updated.(Model)
+	if m.playerStatus.Volume != 70 {
+		t.Fatalf("player bar wheel leaked through notifications modal: volume=%d", m.playerStatus.Volume)
+	}
+
+	// Click closes notifications modal without leaking to sidebar category underneath.
+	updated, _ = m.Update(tea.MouseClickMsg{X: 5, Y: 4, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.showNotifications {
+		t.Fatal("click did not dismiss notifications modal")
+	}
+	if m.activeCategory != CategoryArtists || m.sidebarIndex != 0 {
+		t.Fatalf("click leaked to sidebar underneath notifications modal: cat=%v idx=%d", m.activeCategory, m.sidebarIndex)
+	}
+}
+
+func TestMouse_WheelBlockedInCommandSearchAndHelpModes(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*Model)
+	}{
+		{name: "commandMode", setup: func(m *Model) { m.commandMode = true }},
+		{name: "searchMode", setup: func(m *Model) { m.searchMode = true }},
+		{name: "showHelp", setup: func(m *Model) { m.showHelp = true }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			application := setupTestApp(t)
+			defer application.Close()
+
+			m := New(application)
+			m.width = 100
+			m.height = 30
+			m.sidebarIndex = 0
+			m.contentIndex = 0
+			m.artists = make([]library.Artist, 10)
+			for i := range m.artists {
+				m.artists[i] = library.Artist{ID: fmt.Sprintf("a-%d", i), Name: fmt.Sprintf("Artist %d", i)}
+			}
+			application.Player.SetVolume(75)
+			m.playerStatus = application.Player.GetStatus()
+			tc.setup(&m)
+
+			for _, msg := range []tea.MouseWheelMsg{
+				{X: 5, Y: 5, Button: tea.MouseWheelDown},
+				{X: 45, Y: 5, Button: tea.MouseWheelDown},
+				{X: 50, Y: m.height - 4, Button: tea.MouseWheelUp},
+			} {
+				updated, _ := m.Update(msg)
+				m = updated.(Model)
+			}
+
+			if m.sidebarIndex != 0 || m.contentIndex != 0 || m.playerStatus.Volume != 75 {
+				t.Fatalf("%s did not block mouse wheel: sidebar=%d content=%d vol=%d", tc.name, m.sidebarIndex, m.contentIndex, m.playerStatus.Volume)
+			}
+		})
+	}
+}
+
+func TestMouseHitbox_CompressedScreenOpenAlbumMatchesRenderedRows(t *testing.T) {
+	prevLocale := i18n.CurrentLocale()
+	i18n.SetLocale("pt")
+	defer i18n.SetLocale(prevLocale)
+
+	sizes := []struct {
+		width  int
+		height int
+	}{
+		{55, 18},
+		{65, 20},
+		{72, 22},
+		{80, 24},
+		{100, 30},
+	}
+
+	modes := []struct {
+		name     string
+		useKitty bool
+	}{
+		{name: "no_kitty", useKitty: false},
+		{name: "kitty", useKitty: true},
+	}
+
+	coverDir := t.TempDir()
+	coverFile := createTestImage(t, coverDir, "compressed_album.jpg", true)
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.useKitty {
+				t.Setenv("KITTY_WINDOW_ID", "1")
+			} else {
+				t.Setenv("KITTY_WINDOW_ID", "")
+				t.Setenv("TERM", "xterm-256color")
+				t.Setenv("TERM_PROGRAM", "")
+			}
+
+			application := setupTestApp(t)
+			defer application.Close()
+
+			longArtist := &library.Artist{
+				ID:   "art-long",
+				Name: "Orquestra Sinfônica Extremamente Longa de Exemplo",
+			}
+			longAlbum := &library.Album{
+				ID:         "alb-long",
+				Title:      "Sinfonia Completa em Ré Menor (Edição Comemorativa Estendida)",
+				ArtistID:   longArtist.ID,
+				ArtistName: longArtist.Name,
+				Year:       2025,
+				TrackCount: 12,
+				Duration:   2400,
+			}
+			if mode.useKitty {
+				longAlbum.CoverArtPath = coverFile
+			}
+
+			tracks := make([]library.Track, 12)
+			for i := range tracks {
+				tracks[i] = library.Track{
+					ID:          fmt.Sprintf("trk-%02d", i),
+					Title:       fmt.Sprintf("Track-%02d", i),
+					ArtistID:    longArtist.ID,
+					ArtistName:  longArtist.Name,
+					AlbumID:     longAlbum.ID,
+					AlbumTitle:  longAlbum.Title,
+					TrackNumber: i + 1,
+					Duration:    200,
+					Path:        fmt.Sprintf("/dummy/track-%02d.flac", i),
+					IsAvailable: true,
+				}
+			}
+
+			// Start playback with a long title + RepeatOne + Shuffle so header and player
+			// exercise full-width text in PT locale on compressed terminals.
+			application.Player.Play(library.Track{
+				ID:          "playing-other",
+				Title:       "Faixa Atual em Reprodução com Título Muito Longo para Cabeçalho e Rodapé",
+				ArtistName:  longArtist.Name,
+				AlbumTitle:  longAlbum.Title,
+				Duration:    240,
+				Path:        "/dummy/playing.flac",
+				IsAvailable: true,
+			})
+			application.Player.SetRepeat(player.RepeatOne)
+			application.Player.SetShuffle(true)
+
+			for _, sz := range sizes {
+				t.Run(fmt.Sprintf("%dx%d", sz.width, sz.height), func(t *testing.T) {
+					m := New(application)
+					m.i18n = i18n.New("pt").Messages()
+					m.width = sz.width
+					m.height = sz.height
+					m.activeCategory = CategoryArtists
+					m.activePanel = PanelContent
+					m.selectedArtist = longArtist
+					m.selectedAlbum = longAlbum
+					m.tracks = tracks
+					m.contentIndex = 0
+					m.contentOffset = 0
+					m.playerStatus = application.Player.GetStatus()
+
+					if ph := lipgloss.Height(m.renderPlayer()); ph != 6 {
+						t.Fatalf("%dx%d (%s): expected renderPlayer height 6, got %d", sz.width, sz.height, mode.name, ph)
+					}
+
+					view := m.View()
+					lines := strings.Split(view.Content, "\n")
+					if len(lines) != m.height {
+						t.Fatalf("%dx%d (%s): expected rendered height %d, got %d", sz.width, sz.height, mode.name, m.height, len(lines))
+					}
+
+					contentX := sidebarWidthFor(m.width) + 4
+					visibleChecked := 0
+
+					for y, rawLine := range lines {
+						plain := ansi.Strip(rawLine)
+						for expectedIdx, tr := range tracks {
+							if !strings.Contains(plain, tr.Title) {
+								continue
+							}
+							visibleChecked++
+
+							hit := m.resolveHitbox(contentX, y)
+							if hit.Type != HitboxAlbumTrackItem || hit.Index != expectedIdx {
+								t.Fatalf("%dx%d (%s): row %d rendered %q, but resolveHitbox(%d, %d) returned %+v (want HitboxAlbumTrackItem index %d)",
+									sz.width, sz.height, mode.name, y, plain, contentX, y, hit, expectedIdx)
+							}
+
+							// Hover on row y must target expectedIdx, never expectedIdx+1.
+							hoverModel, _ := m.Update(tea.MouseMotionMsg{X: contentX, Y: y})
+							hm := hoverModel.(Model)
+							if hm.mouseState.HoveredType != HitboxAlbumTrackItem || hm.mouseState.HoveredIndex != expectedIdx {
+								t.Fatalf("%dx%d (%s): hover at row %d targeted type=%v index=%d, want index=%d",
+									sz.width, sz.height, mode.name, y, hm.mouseState.HoveredType, hm.mouseState.HoveredIndex, expectedIdx)
+							}
+
+							// Click on row y must select expectedIdx, never expectedIdx+1.
+							clickBase := m
+							clickModel, _ := clickBase.Update(tea.MouseClickMsg{X: contentX, Y: y, Button: tea.MouseLeft})
+							cm := clickModel.(Model)
+							if cm.contentIndex != expectedIdx {
+								t.Fatalf("%dx%d (%s): click at row %d selected index %d, want %d",
+									sz.width, sz.height, mode.name, y, cm.contentIndex, expectedIdx)
+							}
+							break
+						}
+					}
+
+					// Every tested size has visible tracks except 72x22 in Kitty mode where the
+					// 10-line cover placeholder + 3 header/tracks-header lines fill all 13 inner rows.
+					if !(mode.useKitty && sz.width == 72 && sz.height == 22) && visibleChecked == 0 {
+						t.Fatalf("%dx%d (%s): expected at least one visible album track row in rendered output:\n%s",
+							sz.width, sz.height, mode.name, ansi.Strip(view.Content))
+					}
+				})
+			}
+		})
 	}
 }

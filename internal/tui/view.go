@@ -29,7 +29,7 @@ func (m Model) View() tea.View {
 	if m.width < 50 || m.height < 12 {
 		body := fmt.Sprintf("%s\n\n%d×%d\n%s", m.i18n.TerminalTooSmall, m.width, m.height, m.i18n.TerminalSizeHint)
 		body = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, body)
-		if m.app != nil && m.app.Config != nil && m.app.Config.NoColor {
+		if m.app != nil && m.app.NoColor() {
 			body = ansiSequence.ReplaceAllString(body, "")
 		}
 		v := tea.NewView(body)
@@ -66,20 +66,14 @@ func (m Model) View() tea.View {
 
 	var mainView string
 	if m.sidebarVisible {
-		sidebarWidth := 24
-		if m.width < 80 {
-			sidebarWidth = 20
-		}
-		contentWidth := m.width - sidebarWidth - 2
-		if contentWidth < 30 {
-			contentWidth = 30
-		}
+		sidebarWidth := sidebarWidthFor(m.width)
+		contentWidth := contentWidthFor(m.width, true)
 
 		sidePanel := m.renderSidebar(sidebarWidth, mainHeight)
 		contentPanel := m.renderContent(contentWidth, mainHeight)
 		mainView = lipgloss.JoinHorizontal(lipgloss.Top, sidePanel, contentPanel)
 	} else {
-		contentWidth := m.width - 2
+		contentWidth := contentWidthFor(m.width, false)
 		mainView = m.renderContent(contentWidth, mainHeight)
 	}
 
@@ -97,7 +91,7 @@ func (m Model) View() tea.View {
 	} else if m.showNotifications {
 		fullScreen = m.renderNotificationsModal()
 	}
-	if m.app != nil && m.app.Config != nil && m.app.Config.NoColor {
+	if m.app != nil && m.app.NoColor() {
 		fullScreen = ansiSequence.ReplaceAllString(fullScreen, "")
 	}
 
@@ -137,10 +131,7 @@ func (m Model) renderHeader() string {
 	}
 
 	statusText := "● " + fmt.Sprintf(m.i18n.NowPlaying, displayText(m.playerStatus.CurrentTrack.Title))
-	maxStatusWidth := m.width - lipgloss.Width(title) - 1
-	if maxStatusWidth < 1 {
-		maxStatusWidth = 1
-	}
+	maxStatusWidth := max(1, m.width-lipgloss.Width(title)-3)
 	statusText = truncateString(statusText, maxStatusWidth)
 	statusTag := StatusTagStyle.Render(statusText)
 
@@ -157,7 +148,7 @@ func (m Model) renderSidebar(width, height int) string {
 		m.i18n = i18n.T()
 	}
 	var lines []string
-	lines = append(lines, SubtitleStyle.Render(m.i18n.LibraryHeader))
+	lines = append(lines, SubtitleStyle.Render(truncateToWidth(m.i18n.LibraryHeader, max(1, width-4))))
 
 	for i, name := range CategoryNames() {
 		prefix := "  "
@@ -197,35 +188,25 @@ func (m Model) renderSidebar(width, height int) string {
 
 func (m Model) renderContent(width, height int) string {
 	var sections []string
+	innerW := max(1, width-4)
 
 	// Header breadcrumb
-	breadcrumb := displayText(m.buildBreadcrumb())
-	sections = append(sections, SubtitleStyle.Render(fmt.Sprintf("── %s ──", breadcrumb)))
+	breadcrumb := truncateToWidth(fmt.Sprintf("── %s ──", displayText(m.buildBreadcrumb())), innerW)
+	sections = append(sections, SubtitleStyle.Render(breadcrumb))
 
 	// Check if viewing Album Detail (selectedAlbum != nil)
 	if m.selectedAlbum != nil {
-		alb := m.selectedAlbum
-		var cardBox string
-		durationStr := library.FormatDuration(alb.Duration)
-		_, _, cellCols, cellRows := m.getCoverLayout()
-
-		availBoxWidth := width - 4
-		if availBoxWidth < 24 {
-			availBoxWidth = 24
-		}
-
-		if IsKittySupported() && alb.CoverArtPath != "" && m.width >= 70 && m.height >= 20 {
-			availInfoW := width - cellCols - 6
-			if availInfoW < 20 {
-				availInfoW = 20
-			}
-			cardBox = m.coverManager.RenderPlaceholder(cellCols, cellRows, alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availInfoW)
-		} else {
-			cardBox = TextCoverBox(alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availBoxWidth)
-		}
-
+		cardBox := m.renderAlbumCardBox(width)
 		sections = append(sections, cardBox)
-		sections = append(sections, SubtitleStyle.Render(fmt.Sprintf(m.i18n.TracksHeader, len(m.tracks))))
+
+		tracksHeaderRaw := fmt.Sprintf(m.i18n.TracksHeader, len(m.tracks))
+		tracksHeaderLines := strings.Split(tracksHeaderRaw, "\n")
+		for i, line := range tracksHeaderLines {
+			if line != "" {
+				tracksHeaderLines[i] = truncateToWidth(line, innerW)
+			}
+		}
+		sections = append(sections, SubtitleStyle.Render(strings.Join(tracksHeaderLines, "\n")))
 
 		availableH := contentListHeight(height, lipgloss.Height(cardBox))
 
@@ -589,39 +570,11 @@ func (m Model) renderPlayer() string {
 		trackInfo = m.i18n.NoTrackPlaying
 	}
 
-	var volTag string
-	if st.Muted {
-		volTag = fmt.Sprintf(m.i18n.VolMuted, st.Volume)
-	} else {
-		volTag = fmt.Sprintf(m.i18n.VolLabel, st.Volume)
-	}
-	queueTag := fmt.Sprintf(m.i18n.QueueCount, st.CurrentIndex+1, st.QueueLength)
-	if st.QueueLength == 0 {
-		queueTag = m.i18n.QueueEmpty
-	}
+	scrobbled := m.app != nil && m.app.IsCurrentTrackScrobbled()
+	_, metaRight := playerMetaRight(st, m.i18n, scrobbled)
 
-	repeatTag := ""
-	if st.Repeat == player.RepeatOne {
-		repeatTag = " | " + m.i18n.RepeatTrack
-	} else if st.Repeat == player.RepeatAll {
-		repeatTag = " | " + m.i18n.RepeatAll
-	}
-	shuffleTag := ""
-	if st.Shuffle {
-		shuffleTag = " | " + m.i18n.ShuffleTag
-	}
-
-	lbTag := ""
-	if m.app.ListenBrainz != nil && m.app.ListenBrainz.IsScrobbled() {
-		lbTag = " | " + lipgloss.NewStyle().Foreground(ColorPrimary).Render("[LB ✓]")
-	}
-
-	metaRight := fmt.Sprintf("%s  │  %s%s%s%s", volTag, queueTag, repeatTag, shuffleTag, lbTag)
-
-	availW := m.width - 6
-	if availW < 20 {
-		availW = 20
-	}
+	innerW := max(10, m.width-6)
+	availW := innerW
 	maxTrackInfoW := availW - lipgloss.Width(metaRight) - lipgloss.Width(stateIcon) - 4
 	if maxTrackInfoW < 10 {
 		maxTrackInfoW = 10
@@ -632,12 +585,10 @@ func (m Model) renderPlayer() string {
 		gap = 1
 	}
 	line1 := lipgloss.JoinHorizontal(lipgloss.Center, line1Left, strings.Repeat(" ", gap), metaRight)
+	line1 = truncateToWidth(line1, innerW)
 
 	// Synchronized Lyrics (fixed position above track info and controls)
-	maxW := m.width - 4
-	if maxW < 10 {
-		maxW = 10
-	}
+	maxW := innerW
 
 	var lyricView string
 	var lyricLine string
@@ -681,10 +632,13 @@ func (m Model) renderPlayer() string {
 
 	barFilled := strings.Repeat("━", filled)
 	barEmpty := strings.Repeat("─", progressWidth-filled)
-	progressBar := fmt.Sprintf("%s %s●%s %s", currPosStr, ProgressBarFilled.Render(barFilled), ProgressBarEmpty.Render(barEmpty), durStr)
+	progressBar := truncateToWidth(
+		fmt.Sprintf("%s %s●%s %s", currPosStr, ProgressBarFilled.Render(barFilled), ProgressBarEmpty.Render(barEmpty), durStr),
+		innerW,
+	)
 
 	// Bottom hints
-	hints := SubtitleStyle.Render(m.i18n.FooterShortcuts)
+	hints := SubtitleStyle.Render(truncateToWidth(m.i18n.FooterShortcuts, innerW))
 
 	var playerLines []string
 	playerLines = append(playerLines, lyricView)
@@ -750,17 +704,6 @@ func (m Model) renderHelpModal(background string) string {
 	helpText := header + helpBody + footer
 	modal := HelpModalStyle.Render(helpText)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal, lipgloss.WithWhitespaceChars(" "))
-}
-
-func (m Model) mainHeightWithoutInput() int {
-	return max(6, m.height-1-6) // Header and player bar.
-}
-
-func contentListHeight(mainHeight, albumCardHeight int) int {
-	if albumCardHeight > 0 {
-		mainHeight -= albumCardHeight + 2
-	}
-	return max(2, mainHeight-4)
 }
 
 // contentWindow preserves the first visible item and only scrolls to keep

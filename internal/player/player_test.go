@@ -331,3 +331,99 @@ func TestCommandTimeoutMarksPlayerUnavailable(t *testing.T) {
 		t.Fatalf("expected timeout error, got %q", status.ErrorMsg)
 	}
 }
+
+func TestNonPropertyEventBurstBeforeCommandAckDoesNotDeadlock(t *testing.T) {
+	client, server := net.Pipe()
+	p := New("mpv", 80)
+	p.mu.Lock()
+	p.conn = client
+	p.writer = bufio.NewWriter(client)
+	p.health = HealthReady
+	p.commandTimeout = 500 * time.Millisecond
+	p.mu.Unlock()
+	p.readWG.Add(1)
+	go func() {
+		defer p.readWG.Done()
+		p.readLoop(client)
+	}()
+	t.Cleanup(func() {
+		p.Close()
+		_ = server.Close()
+	})
+
+	go func() {
+		scanner := bufio.NewScanner(server)
+		if !scanner.Scan() {
+			return
+		}
+		var request testIPCRequest
+		if json.Unmarshal(scanner.Bytes(), &request) != nil {
+			return
+		}
+		encoder := json.NewEncoder(server)
+		// Send >32 non-property-change events before acknowledging the IPC command.
+		// Previously this deadlocked readLoop -> events <- msg -> handleIPCEvent -> p.mu.Lock()
+		// because sendCommandLocked held p.mu.Lock() while awaiting the ACK.
+		for range 50 {
+			_ = encoder.Encode(map[string]any{"event": "playback-restart"})
+		}
+		_ = encoder.Encode(map[string]any{"request_id": request.RequestID, "error": "success"})
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		p.SeekAbsolute(15)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("command deadlocked while non-property-change events arrived before ACK")
+	}
+
+	status := p.GetStatus()
+	if status.Health != HealthReady || !p.Available() {
+		t.Fatalf("expected player to remain HealthReady after event burst, got %+v", status)
+	}
+	if status.Position != 15 {
+		t.Fatalf("expected position 15 after seek, got %v", status.Position)
+	}
+}
+
+func TestTickMockCompletionReportsEOFReason(t *testing.T) {
+	p := New("mpv", 80)
+	p.EnableMockForTests()
+	defer p.Close()
+
+	var mu sync.Mutex
+	var reasons []string
+	p.SetOnTrackEndCallback(func(track *library.Track, position float64, duration float64, reason string) {
+		mu.Lock()
+		reasons = append(reasons, reason)
+		mu.Unlock()
+	})
+
+	p.PlayQueue([]library.Track{
+		{ID: "t1", Title: "Track 1", Duration: 10},
+		{ID: "t2", Title: "Track 2", Duration: 20},
+	}, 0)
+
+	p.TickMock(10)
+
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reasons) >= 1
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reasons) != 1 || reasons[0] != "eof" {
+		t.Fatalf("expected single onTrackEnd reason 'eof', got %v", reasons)
+	}
+	st := p.GetStatus()
+	if st.CurrentTrack == nil || st.CurrentTrack.ID != "t2" {
+		t.Fatalf("expected mock playback to advance to t2 after EOF, got %+v", st.CurrentTrack)
+	}
+}

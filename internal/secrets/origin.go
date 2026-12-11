@@ -10,6 +10,8 @@ import (
 )
 
 var (
+	ErrInvalidOrigin  = errors.New("invalid listenbrainz url")
+	ErrHTTPSRequired  = errors.New("listenbrainz url must use https")
 	ErrOriginMismatch = errors.New("listenbrainz token is bound to a different origin")
 	ErrOriginUnbound  = errors.New("listenbrainz token has no authorized origin")
 )
@@ -27,23 +29,30 @@ type ListenBrainzCredential struct {
 func NormalizeListenBrainzOrigin(rawURL string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return "", errors.New("empty listenbrainz url")
+		return "", fmt.Errorf("%w: empty", ErrInvalidOrigin)
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
-		return "", errors.New("invalid listenbrainz url")
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidOrigin, err)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("%w: missing host", ErrInvalidOrigin)
 	}
 	if parsed.User != nil {
-		return "", errors.New("listenbrainz url must not contain userinfo")
+		return "", fmt.Errorf("%w: must not contain userinfo", ErrInvalidOrigin)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.ToLower(parsed.Hostname())
 	if host == "" {
-		return "", errors.New("invalid listenbrainz host")
+		return "", fmt.Errorf("%w: invalid host", ErrInvalidOrigin)
+	}
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("%w: unsupported scheme", ErrInvalidOrigin)
 	}
 	if scheme != "https" {
-		if !(scheme == "http" && (host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()))) {
-			return "", errors.New("listenbrainz url must use https")
+		ip := net.ParseIP(host)
+		if !(host == "localhost" || (ip != nil && ip.IsLoopback())) {
+			return "", fmt.Errorf("%w", ErrHTTPSRequired)
 		}
 	}
 	port := parsed.Port()

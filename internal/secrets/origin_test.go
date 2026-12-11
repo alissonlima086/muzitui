@@ -9,25 +9,28 @@ func TestNormalizeListenBrainzOrigin(t *testing.T) {
 	tests := []struct {
 		input   string
 		want    string
-		wantErr bool
+		wantErr error
 	}{
-		{"https://api.listenbrainz.org", "https://api.listenbrainz.org", false},
-		{"HTTPS://API.ListenBrainz.org:443/1/submit", "https://api.listenbrainz.org", false},
-		{"https://lb.example.com:8443/api", "https://lb.example.com:8443", false},
-		{"http://localhost:8080/v1", "http://localhost:8080", false},
-		{"http://127.0.0.1:80/v1", "http://127.0.0.1", false},
-		{"http://[::1]:9000", "http://[::1]:9000", false},
-		{"http://api.listenbrainz.org", "", true},
-		{"https://user:pass@api.listenbrainz.org", "", true},
-		{"ftp://api.listenbrainz.org", "", true},
-		{"", "", true},
+		{"https://api.listenbrainz.org", "https://api.listenbrainz.org", nil},
+		{"HTTPS://API.ListenBrainz.org:443/1/submit", "https://api.listenbrainz.org", nil},
+		{"https://lb.example.com:8443/api", "https://lb.example.com:8443", nil},
+		{"http://localhost:8080/v1", "http://localhost:8080", nil},
+		{"http://127.0.0.1:80/v1", "http://127.0.0.1", nil},
+		{"http://[::1]:9000", "http://[::1]:9000", nil},
+		{"http://[::1]:80/v1", "http://[::1]", nil},
+		{"http://api.listenbrainz.org", "", ErrHTTPSRequired},
+		{"ftp://api.listenbrainz.org", "", ErrInvalidOrigin},
+		{"https://user:pass@api.listenbrainz.org", "", ErrInvalidOrigin},
+		{"https://", "", ErrInvalidOrigin},
+		{"not-a-url", "", ErrInvalidOrigin},
+		{"", "", ErrInvalidOrigin},
 	}
 
 	for _, tc := range tests {
 		got, err := NormalizeListenBrainzOrigin(tc.input)
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("NormalizeListenBrainzOrigin(%q) = %q, expected error", tc.input, got)
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("NormalizeListenBrainzOrigin(%q) = (%q, %v), want error matching %v", tc.input, got, err, tc.wantErr)
 			}
 			continue
 		}

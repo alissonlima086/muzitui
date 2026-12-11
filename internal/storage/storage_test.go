@@ -801,3 +801,84 @@ func TestOpenCreatesPrivateSQLiteFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyScanBatchAfterConsolidateArtistsPreservesLegacyAlbumID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "consolidate_batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Seed a fragmented artist and album whose ID is derived from the fragmented artist ID.
+	featArtist, err := s.UpsertArtist("Dianne feat. Arjen Lucassen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyAlbum, err := s.UpsertAlbum("Afterglow", featArtist.ID, featArtist.Name, 2025, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstTrack := &library.Track{
+		Path:       "/music/dianne/afterglow/01.flac",
+		Title:      "Afterglow",
+		ArtistID:   featArtist.ID,
+		ArtistName: featArtist.Name,
+		AlbumID:    legacyAlbum.ID,
+		AlbumTitle: legacyAlbum.Title,
+		Duration:   240,
+	}
+	if err := s.UpsertTrack(firstTrack); err != nil {
+		t.Fatal(err)
+	}
+
+	// ConsolidateArtists reassigns the album to canonical "Dianne" while preserving legacyAlbum.ID.
+	if err := s.ConsolidateArtists(); err != nil {
+		t.Fatalf("ConsolidateArtists failed: %v", err)
+	}
+	canonicalArtist, err := s.UpsertArtist("Dianne")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedNewHash := hashID("album", canonicalArtist.ID, "Afterglow")
+	if legacyAlbum.ID == expectedNewHash {
+		t.Fatalf("test setup expected legacy album ID %q to differ from canonical hash %q", legacyAlbum.ID, expectedNewHash)
+	}
+
+	// Subsequent ApplyScanBatch for the same (title, artist_id) must not hit UNIQUE(title, artist_id)
+	// and must reuse legacyAlbum.ID.
+	secondTrack := &library.Track{
+		Path:       "/music/dianne/afterglow/02.flac",
+		Title:      "Echoes",
+		ArtistName: "Dianne",
+		AlbumTitle: "Afterglow",
+		Year:       2025,
+		Duration:   210,
+	}
+	if err := s.ApplyScanBatch([]*library.Track{secondTrack}); err != nil {
+		t.Fatalf("ApplyScanBatch failed after ConsolidateArtists: %v", err)
+	}
+	if secondTrack.ArtistID != canonicalArtist.ID {
+		t.Fatalf("expected secondTrack ArtistID=%s, got %s", canonicalArtist.ID, secondTrack.ArtistID)
+	}
+	if secondTrack.AlbumID != legacyAlbum.ID {
+		t.Fatalf("expected secondTrack AlbumID=%s (legacy ID preserved), got %s", legacyAlbum.ID, secondTrack.AlbumID)
+	}
+
+	if err := s.FinalizeScan([]string{firstTrack.Path, secondTrack.Path}); err != nil {
+		t.Fatalf("FinalizeScan failed: %v", err)
+	}
+	alb, err := s.GetAlbum(legacyAlbum.ID)
+	if err != nil {
+		t.Fatalf("GetAlbum failed: %v", err)
+	}
+	if alb.TrackCount != 2 || alb.Duration != 450 {
+		t.Fatalf("unexpected album counts after FinalizeScan: track_count=%d duration=%v", alb.TrackCount, alb.Duration)
+	}
+	art, err := s.GetArtist(canonicalArtist.ID)
+	if err != nil {
+		t.Fatalf("GetArtist failed: %v", err)
+	}
+	if art.AlbumCount != 1 || art.TrackCount != 2 {
+		t.Fatalf("unexpected artist counts after FinalizeScan: album_count=%d track_count=%d", art.AlbumCount, art.TrackCount)
+	}
+}

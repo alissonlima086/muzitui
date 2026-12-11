@@ -3,6 +3,7 @@ package library
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -362,4 +363,164 @@ func TestScannerNonFLACIncrementalAndAvailability(t *testing.T) {
 		t.Errorf("expected removed track to be marked unavailable")
 	}
 	_ = res4
+}
+
+type batchMockStorage struct {
+	*mockStorage
+	batchSizes         []int
+	finalizeCalls      int
+	lastFinalizedPaths []string
+	upsertTrackCalls   int
+	nextID             int
+}
+
+func newBatchMockStorage() *batchMockStorage {
+	return &batchMockStorage{
+		mockStorage: newMockStorage(),
+	}
+}
+
+func (b *batchMockStorage) UpsertTrack(track *Track) error {
+	b.upsertTrackCalls++
+	return b.mockStorage.UpsertTrack(track)
+}
+
+func (b *batchMockStorage) ApplyScanBatch(tracks []*Track) error {
+	b.batchSizes = append(b.batchSizes, len(tracks))
+	for _, track := range tracks {
+		if track == nil {
+			continue
+		}
+		if track.ID == "" {
+			b.nextID++
+			track.ID = fmt.Sprintf("track-%03d", b.nextID)
+		} else {
+			// Simulate ON CONFLICT(id) DO UPDATE SET path = excluded.path for moved tracks.
+			for oldPath, existing := range b.tracks {
+				if existing.ID == track.ID && oldPath != track.Path {
+					delete(b.tracks, oldPath)
+					delete(b.existingPaths, oldPath)
+				}
+			}
+		}
+		artist, err := b.UpsertArtist(DeterminePrimaryArtist(track.AlbumArtist, track.ArtistName))
+		if err != nil {
+			return err
+		}
+		track.ArtistID = artist.ID
+		album, err := b.UpsertAlbum(track.AlbumTitle, artist.ID, artist.Name, track.Year, track.CoverArtPath, track.IsSingle)
+		if err != nil {
+			return err
+		}
+		track.AlbumID = album.ID
+		trackCopy := *track
+		b.tracks[track.Path] = &trackCopy
+		b.existingPaths[track.Path] = TrackFileInfo{
+			ID:                 track.ID,
+			Fingerprint:        track.Fingerprint,
+			MusicBrainzTrackID: track.MusicBrainzTrackID,
+			ModTime:            track.ModTime,
+			Size:               track.Size,
+		}
+	}
+	return nil
+}
+
+func (b *batchMockStorage) FinalizeScan(validPaths []string) error {
+	b.finalizeCalls++
+	b.lastFinalizedPaths = append([]string(nil), validPaths...)
+	return b.SyncTrackAvailability(validPaths)
+}
+
+func TestScannerBatchCommitMoveDetectionAndFinalize(t *testing.T) {
+	tmpDir := t.TempDir()
+	coverCacheDir := filepath.Join(tmpDir, "covers")
+	musicRoot := filepath.Join(tmpDir, "Music")
+	albumDir := filepath.Join(musicRoot, "BatchArtist", "BatchAlbum")
+	if err := os.MkdirAll(albumDir, 0755); err != nil {
+		t.Fatalf("failed to create album dir: %v", err)
+	}
+
+	const totalFiles = 105
+	paths := make([]string, totalFiles)
+	for i := range totalFiles {
+		p := filepath.Join(albumDir, fmt.Sprintf("%03d. Track %03d.mp3", i+1, i+1))
+		content := fmt.Sprintf("unique-audio-payload-%03d", i)
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to create fixture %d: %v", i, err)
+		}
+		paths[i] = p
+	}
+
+	st := newBatchMockStorage()
+	scanner := NewScanner(st, coverCacheDir)
+
+	// 1. Initial scan exercises batching (100 + 5) and FinalizeScan.
+	res1, err := scanner.Scan([]string{musicRoot}, nil)
+	if err != nil {
+		t.Fatalf("initial batch scan failed: %v", err)
+	}
+	if res1.TotalFilesScanned != totalFiles || res1.NewTracksAdded != totalFiles {
+		t.Fatalf("unexpected initial counts: %+v", res1)
+	}
+	if res1.BatchesCommitted != 2 {
+		t.Fatalf("expected 2 committed batches, got %d", res1.BatchesCommitted)
+	}
+	if len(st.batchSizes) != 2 || st.batchSizes[0] != 100 || st.batchSizes[1] != 5 {
+		t.Fatalf("unexpected batch sizes: %v", st.batchSizes)
+	}
+	if st.upsertTrackCalls != 0 {
+		t.Fatalf("expected batch path without per-track UpsertTrack fallback, got %d calls", st.upsertTrackCalls)
+	}
+	if st.finalizeCalls != 1 || len(st.lastFinalizedPaths) != totalFiles {
+		t.Fatalf("unexpected finalize state: calls=%d paths=%d", st.finalizeCalls, len(st.lastFinalizedPaths))
+	}
+
+	// 2. Second scan without changes skips all tracks via fingerprint + stat cache.
+	res2, err := scanner.Scan([]string{musicRoot}, nil)
+	if err != nil {
+		t.Fatalf("incremental batch scan failed: %v", err)
+	}
+	if res2.TracksSkipped != totalFiles || res2.BatchesCommitted != 0 {
+		t.Fatalf("expected %d skipped and 0 batches, got %+v", totalFiles, res2)
+	}
+	if st.finalizeCalls != 2 {
+		t.Fatalf("expected finalizeCalls=2, got %d", st.finalizeCalls)
+	}
+
+	// 3. Move one file and remove another; verify move detection preserves ID and FinalizeScan marks removed unavailable.
+	movedOldPath := paths[0]
+	movedOrigID := st.tracks[movedOldPath].ID
+	movedNewDir := filepath.Join(musicRoot, "BatchArtist", "MovedAlbum")
+	if err := os.MkdirAll(movedNewDir, 0755); err != nil {
+		t.Fatalf("failed to create moved dir: %v", err)
+	}
+	movedNewPath := filepath.Join(movedNewDir, "001. Track 001.mp3")
+	if err := os.Rename(movedOldPath, movedNewPath); err != nil {
+		t.Fatalf("failed to move track: %v", err)
+	}
+
+	removedPath := paths[1]
+	if err := os.Remove(removedPath); err != nil {
+		t.Fatalf("failed to remove track: %v", err)
+	}
+
+	res3, err := scanner.Scan([]string{musicRoot}, nil)
+	if err != nil {
+		t.Fatalf("rescan after move/remove failed: %v", err)
+	}
+	if res3.TracksMoved != 1 || res3.TracksSkipped != totalFiles-2 || res3.NewTracksAdded != 0 || res3.BatchesCommitted != 1 {
+		t.Fatalf("unexpected move/remove scan result: %+v", res3)
+	}
+	movedTrack := st.tracks[movedNewPath]
+	if movedTrack == nil || movedTrack.ID != movedOrigID || !movedTrack.IsAvailable {
+		t.Fatalf("moved track did not preserve ID=%q or availability: %+v", movedOrigID, movedTrack)
+	}
+	removedTrack := st.tracks[removedPath]
+	if removedTrack == nil || removedTrack.IsAvailable {
+		t.Fatalf("expected removed track to remain stored and unavailable, got %+v", removedTrack)
+	}
+	if st.finalizeCalls != 3 {
+		t.Fatalf("expected finalizeCalls=3, got %d", st.finalizeCalls)
+	}
 }

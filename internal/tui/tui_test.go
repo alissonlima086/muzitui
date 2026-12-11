@@ -12,11 +12,17 @@ import (
 
 	"music/internal/app"
 	"music/internal/config"
+	"music/internal/i18n"
 	"music/internal/library"
 	"music/internal/player"
 )
 
 func setupTestApp(t *testing.T) *app.App {
+	t.Helper()
+	return setupTestAppWithConfig(t, nil)
+}
+
+func setupTestAppWithConfig(t *testing.T, configure func(*config.FileConfig)) *app.App {
 	t.Helper()
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.toml")
@@ -25,6 +31,9 @@ func setupTestApp(t *testing.T) *app.App {
 	settings := &config.FileConfig{
 		Library: config.LibrarySettings{MusicDirs: []string{tmpDir}, DatabasePath: dbPath},
 		Player:  config.PlayerSettings{MpvPath: "mock-mpv", DefaultVolume: 80},
+	}
+	if configure != nil {
+		configure(settings)
 	}
 	if err := config.NewRepository(configPath).Save(settings); err != nil {
 		t.Fatal(err)
@@ -162,16 +171,32 @@ func TestSmallTerminalAndNotificationHistory(t *testing.T) {
 }
 
 func TestConfigurableShortcutAndNoColor(t *testing.T) {
-	application := setupTestApp(t)
+	application := setupTestAppWithConfig(t, func(cfg *config.FileConfig) {
+		cfg.Interface.Shortcuts = map[string]string{"play_pause": "x"}
+		cfg.Interface.NoColor = true
+	})
 	defer application.Close()
-	application.Config.Shortcuts["play_pause"] = "x"
-	application.Config.NoColor = true
 	m := New(application)
 	m.width, m.height = 100, 30
 	updated, _ := m.Update(tea.KeyPressMsg{Code: 'x'})
 	m = updated.(Model)
 	if strings.Contains(m.View().Content, "\x1b[") {
 		t.Fatal("no-color mode emitted ANSI control sequences")
+	}
+}
+
+func TestListenBrainzCommandsWhenServiceUnavailable(t *testing.T) {
+	m := Model{
+		app:  &app.App{},
+		i18n: i18n.T(),
+	}
+
+	for _, cmd := range []string{"lb sync", "lb status", "lb retry"} {
+		m.statusMsg = ""
+		m.ExecuteCommand(cmd)
+		if m.statusMsg != m.i18n.ListenBrainzUnavailable {
+			t.Fatalf("ExecuteCommand(%q) set statusMsg=%q, want %q", cmd, m.statusMsg, m.i18n.ListenBrainzUnavailable)
+		}
 	}
 }
 

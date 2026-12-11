@@ -76,7 +76,6 @@ type Model struct {
 	coverManager   *CoverManager
 	width          int
 	height         int
-	resizeCounter  uint64
 	activePanel    int // PanelSidebar or PanelContent
 	sidebarVisible bool
 
@@ -148,13 +147,13 @@ func New(application *app.App) Model {
 	}
 
 	leadSec := 0.30
-	if application.Config != nil && application.Config.LyricsOffsetMs != 0 {
-		leadSec = float64(application.Config.LyricsOffsetMs) / 1000.0
+	if offsetMs := application.LyricsOffsetMs(); offsetMs != 0 {
+		leadSec = float64(offsetMs) / 1000.0
 	}
 
 	msgBundle := i18n.T()
-	if application != nil && application.I18n != nil {
-		msgBundle = application.I18n.Messages()
+	if application != nil {
+		msgBundle = application.Messages()
 	}
 
 	initialStatus := application.GetStatusMsg()
@@ -178,7 +177,7 @@ func New(application *app.App) Model {
 
 	return Model{
 		app:                application,
-		coverManager:       NewCoverManager(application.Config.CoverCacheDir),
+		coverManager:       NewCoverManager(application.CoverCacheDir()),
 		lyricsManager:      lyrics.NewManager(),
 		activePanel:        PanelSidebar,
 		sidebarVisible:     true,
@@ -227,8 +226,8 @@ func (m Model) selectedTrackForAction() *library.Track {
 }
 
 func (m Model) shortcut(action, key string) bool {
-	if m.app != nil && m.app.Config != nil {
-		if configured := m.app.Config.Shortcuts[action]; configured != "" {
+	if m.app != nil {
+		if configured := m.app.Shortcut(action); configured != "" {
 			return key == configured
 		}
 	}
@@ -315,16 +314,18 @@ func (m Model) clearSearch() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) hasOverlayOpen() bool {
+	return m.showHelp || m.showSettings || m.showUnlock || m.showNotifications
+}
+
 // Update handles events and state transitions.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.resizeCounter++
-		curCounter := m.resizeCounter
 
-		if m.showHelp || m.showSettings || m.showUnlock {
+		if m.hasOverlayOpen() {
 			return m, m.coverManager.ForceClearCmd()
 		}
 
@@ -336,9 +337,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.coverManager.DebouncedLoadCoverCmd(
 					m.selectedAlbum.CoverArtPath,
 					row, col, cellCols, cellRows,
-					curCounter,
 					50*time.Millisecond,
-					&m.resizeCounter,
 				)
 			}
 			return m, m.coverManager.ForceClearCmd()
@@ -349,7 +348,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case CoverLoadedMsg:
-		if m.showHelp || m.showSettings || m.showUnlock {
+		if m.hasOverlayOpen() {
 			return m, m.coverManager.ForceClearCmd()
 		}
 		if msg.Generation < m.coverManager.Generation() {
@@ -403,7 +402,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Self-healing: if on album detail page, dimensions are valid, modal is not open,
 		// and cover is not displayed or loading, automatically recover and trigger loadAlbumCoverCmd.
-		if !m.showHelp && !m.showSettings && !m.showUnlock && m.selectedAlbum != nil && m.selectedAlbum.CoverArtPath != "" &&
+		if !m.hasOverlayOpen() && m.selectedAlbum != nil && m.selectedAlbum.CoverArtPath != "" &&
 			m.width >= 70 && m.height >= 20 &&
 			!m.coverManager.IsDisplayed() &&
 			!m.coverManager.IsLoading() &&
@@ -495,6 +494,9 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.showNotifications {
 		if keyStr == "q" || keyStr == "esc" || keyStr == "enter" || keyStr == "?" {
 			m.showNotifications = false
+			if m.selectedAlbum != nil {
+				return m, m.loadAlbumCoverCmd(m.selectedAlbum)
+			}
 		}
 		return m, nil
 	}
@@ -759,55 +761,42 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) navigateBack() (bool, tea.Cmd) {
+	if m.activePanel != PanelContent {
+		return false, nil
+	}
+	if m.selectedAlbum != nil {
+		m.selectedAlbum = nil
+		m.contentPosition = m.savedAlbumPosition
+		return true, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+	}
+	if m.selectedArtist != nil {
+		m.selectedArtist = nil
+		m.contentPosition = m.savedArtistPosition
+		return true, m.loadCategoryDataCmd()
+	}
+	if m.selectedPlaylist != nil {
+		m.selectedPlaylist = nil
+		m.contentPosition = m.savedPlaylistPosition
+		return true, m.loadCategoryDataCmd()
+	}
+	if m.sidebarVisible {
+		m.activePanel = PanelSidebar
+		return true, nil
+	}
+	return false, nil
+}
+
 func (m Model) handleQuitOrBack() (tea.Model, tea.Cmd) {
-	// If viewing album detail or artist albums, go back
-	if m.activePanel == PanelContent {
-		if m.selectedAlbum != nil {
-			m.selectedAlbum = nil
-			m.contentPosition = m.savedAlbumPosition
-			return m, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
-		}
-		if m.selectedArtist != nil {
-			m.selectedArtist = nil
-			m.contentPosition = m.savedArtistPosition
-			return m, m.loadCategoryDataCmd()
-		}
-		if m.selectedPlaylist != nil {
-			m.selectedPlaylist = nil
-			m.contentPosition = m.savedPlaylistPosition
-			return m, m.loadCategoryDataCmd()
-		}
-		// If at top level of content panel, focus sidebar
-		if m.sidebarVisible {
-			m.activePanel = PanelSidebar
-			return m, nil
-		}
+	if handled, cmd := m.navigateBack(); handled {
+		return m, cmd
 	}
 	return m, tea.Sequence(m.coverManager.ClearCmd(), tea.Quit)
 }
 
 func (m Model) handleBack() (tea.Model, tea.Cmd) {
-	if m.activePanel == PanelContent {
-		if m.selectedAlbum != nil {
-			m.selectedAlbum = nil
-			m.contentPosition = m.savedAlbumPosition
-			return m, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
-		}
-		if m.selectedArtist != nil {
-			m.selectedArtist = nil
-			m.contentPosition = m.savedArtistPosition
-			return m, m.loadCategoryDataCmd()
-		}
-		if m.selectedPlaylist != nil {
-			m.selectedPlaylist = nil
-			m.contentPosition = m.savedPlaylistPosition
-			return m, m.loadCategoryDataCmd()
-		}
-		if m.sidebarVisible {
-			m.activePanel = PanelSidebar
-		}
-	}
-	return m, nil
+	_, cmd := m.navigateBack()
+	return m, cmd
 }
 
 func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
@@ -1115,10 +1104,7 @@ func (m Model) getCoverLayout() (row, col, cellCols, cellRows int) {
 	// Row 5: First inner line of placeholder
 	row = headerHeight + breadcrumbHeight + 3
 
-	sidebarWidth := 24
-	if m.width < 80 {
-		sidebarWidth = 20
-	}
+	sidebarWidth := sidebarWidthFor(m.width)
 
 	if m.sidebarVisible {
 		// sidebar (sidebarWidth) + content left border (1) + padding (1) + placeholder left border (1) + 1

@@ -8,7 +8,6 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"music/internal/library"
-	"music/internal/player"
 )
 
 // HitboxType identifies the kind of interactive UI region clicked or hovered.
@@ -17,6 +16,7 @@ type HitboxType int
 const (
 	HitboxNone HitboxType = iota
 	HitboxModalHelp
+	HitboxModalNotifications
 	HitboxSidebarCategory
 	HitboxContentItem
 	HitboxAlbumTrackItem
@@ -59,46 +59,6 @@ func absInt(n int) int {
 	return n
 }
 
-// getAlbumCardHeight calculates the exact line height of the album card box.
-func (m Model) getAlbumCardHeight() int {
-	if m.selectedAlbum == nil {
-		return 0
-	}
-	alb := m.selectedAlbum
-	durationStr := library.FormatDuration(alb.Duration)
-	_, _, cellCols, cellRows := m.getCoverLayout()
-
-	sidebarWidth := 24
-	if m.width < 80 {
-		sidebarWidth = 20
-	}
-
-	contentWidth := m.width - 2
-	if m.sidebarVisible {
-		contentWidth = m.width - sidebarWidth - 2
-	}
-	if contentWidth < 30 {
-		contentWidth = 30
-	}
-
-	availBoxWidth := contentWidth - 4
-	if availBoxWidth < 24 {
-		availBoxWidth = 24
-	}
-
-	if IsKittySupported() && alb.CoverArtPath != "" && m.width >= 70 && m.height >= 20 {
-		availInfoW := contentWidth - cellCols - 6
-		if availInfoW < 20 {
-			availInfoW = 20
-		}
-		cardBox := m.coverManager.RenderPlaceholder(cellCols, cellRows, alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availInfoW)
-		return lipgloss.Height(cardBox)
-	}
-
-	cardBox := TextCoverBox(alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availBoxWidth)
-	return lipgloss.Height(cardBox)
-}
-
 // resolveHitbox determines which interactive element (if any) is located at coordinate (x, y).
 func (m Model) resolveHitbox(x, y int) Hitbox {
 	if m.width < 50 || m.height < 12 {
@@ -107,6 +67,9 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 
 	if m.showHelp {
 		return Hitbox{Type: HitboxModalHelp, X: 0, Y: 0, W: m.width, H: m.height}
+	}
+	if m.showNotifications {
+		return Hitbox{Type: HitboxModalNotifications, X: 0, Y: 0, W: m.width, H: m.height}
 	}
 
 	// Do not allow mouse clicks to interfere with command mode or search input
@@ -127,27 +90,8 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 				return Hitbox{Type: HitboxPlayerPlayPause, X: 2, Y: y, W: 15, H: 1}
 			}
 
-			volTag := fmt.Sprintf(m.i18n.VolLabel, m.playerStatus.Volume)
-			if m.playerStatus.Muted {
-				volTag = fmt.Sprintf(m.i18n.VolMuted, m.playerStatus.Volume)
-			}
-			queueTag := fmt.Sprintf(m.i18n.QueueCount, m.playerStatus.CurrentIndex+1, m.playerStatus.QueueLength)
-			if m.playerStatus.QueueLength == 0 {
-				queueTag = m.i18n.QueueEmpty
-			}
-			repeatTag := ""
-			if m.playerStatus.Repeat != player.RepeatOff {
-				if m.playerStatus.Repeat == player.RepeatOne {
-					repeatTag = m.i18n.RepeatTrack
-				} else {
-					repeatTag = m.i18n.RepeatAll
-				}
-			}
-			shuffleTag := ""
-			if m.playerStatus.Shuffle {
-				shuffleTag = " | " + m.i18n.ShuffleTag
-			}
-			metaRight := fmt.Sprintf("%s  │  %s%s%s", volTag, queueTag, repeatTag, shuffleTag)
+			scrobbled := m.app != nil && m.app.IsCurrentTrackScrobbled()
+			volTag, metaRight := playerMetaRight(m.playerStatus, m.i18n, scrobbled)
 			metaRightW := lipgloss.Width(metaRight)
 			volTagW := lipgloss.Width(volTag)
 			metaStartX := m.width - metaRightW - 4
@@ -189,10 +133,7 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 		return Hitbox{Type: HitboxNone}
 	}
 
-	sidebarWidth := 24
-	if m.width < 80 {
-		sidebarWidth = 20
-	}
+	sidebarWidth := sidebarWidthFor(m.width)
 
 	// Sidebar Hitboxes
 	if m.sidebarVisible && x < sidebarWidth {
@@ -351,6 +292,13 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.showNotifications {
+		m.showNotifications = false
+		if m.selectedAlbum != nil {
+			return m, m.loadAlbumCoverCmd(m.selectedAlbum)
+		}
+		return m, nil
+	}
 
 	if m.commandMode || m.searchMode {
 		return m, nil
@@ -467,7 +415,7 @@ func (m Model) isInsideSearchBar(x, y int) bool {
 
 // handleMouseWheel processes mouse wheel scroll events across panels.
 func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.showUnlock {
+	if m.showUnlock || m.showHelp || m.showNotifications || m.commandMode || m.searchMode {
 		return m, nil
 	}
 	if m.showSettings && m.settings != nil {
@@ -489,10 +437,7 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	sidebarWidth := 24
-	if m.width < 80 {
-		sidebarWidth = 20
-	}
+	sidebarWidth := sidebarWidthFor(m.width)
 
 	// Wheel on sidebar moves sidebarIndex without disturbing content view
 	if m.sidebarVisible && msg.X < sidebarWidth && msg.Y >= 1 && msg.Y < playerStartY {

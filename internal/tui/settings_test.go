@@ -37,7 +37,7 @@ func TestSettingsNeverRenderTokenPlaintext(t *testing.T) {
 	model := New(application)
 	model.width, model.height = 100, 35
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 	secret := "private-token-must-not-render"
 	model.settings.fields[settingsLBToken].value = secret
 	model.settings.tokenChanged = true
@@ -54,7 +54,7 @@ func TestSettingsAcceptBracketedPasteAndReplaceDefaults(t *testing.T) {
 	model := New(application)
 	model.width, model.height = 100, 35
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 	model.settings.selected = settingsMusicDirs
 
 	updated, _ := model.Update(tea.PasteMsg{Content: "/music/one\n/music/two\n"})
@@ -87,7 +87,7 @@ func TestSettingsSaveWithVisibleActionAndSimpleShortcut(t *testing.T) {
 	model := New(application)
 	model.width, model.height = 100, 35
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 
 	// The visible Save action is reachable with Tab and Enter.
 	for range len(settingsPages[0]) {
@@ -110,7 +110,7 @@ func TestSettingsSaveWithVisibleActionAndSimpleShortcut(t *testing.T) {
 	model = New(application)
 	model.width, model.height = 100, 35
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 	updated, _ = model.Update(tea.KeyPressMsg{Code: 's'})
 	if updated.(Model).showSettings {
 		t.Fatal("s shortcut did not save settings")
@@ -122,7 +122,7 @@ func TestSettingsEditingReplacesExistingValueOnFirstKey(t *testing.T) {
 	defer application.Close()
 	model := New(application)
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 	model.settings.selected = settingsDefaultVolume
 
 	updated, _ := model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -146,13 +146,14 @@ func TestSettingsEditingReplacesExistingValueOnFirstKey(t *testing.T) {
 }
 
 func TestSettingsRenderUsesPagesAndVisibleActions(t *testing.T) {
-	application := setupTestApp(t)
+	application := setupTestAppWithConfig(t, func(cfg *config.FileConfig) {
+		cfg.Interface.Language = "en"
+	})
 	defer application.Close()
-	application.Config.Language = "en"
 	model := New(application)
 	model.width, model.height = 100, 30
 	model.showSettings = true
-	model.settings = newSettingsState(application.Config)
+	model.settings = newSettingsState(application.ActiveConfigSnapshot())
 
 	general := model.renderSettings()
 	if !strings.Contains(general, "Save") || !strings.Contains(general, "Discard") {
@@ -173,7 +174,7 @@ func TestSettingsTextEditingSupportsCursorSelectionAndDelete(t *testing.T) {
 	defer application.Close()
 	m := New(application)
 	m.showSettings = true
-	m.settings = newSettingsState(application.Config)
+	m.settings = newSettingsState(application.ActiveConfigSnapshot())
 	m.settings.selected = settingsDefaultVolume
 
 	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -196,7 +197,7 @@ func TestSettingsDirtyStateRequiresDiscardConfirmation(t *testing.T) {
 	defer application.Close()
 	m := New(application)
 	m.showSettings = true
-	m.settings = newSettingsState(application.Config)
+	m.settings = newSettingsState(application.ActiveConfigSnapshot())
 	m.settings.selected = settingsScanStartup
 	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(Model)
@@ -224,7 +225,7 @@ func TestSettingsDirectoryBrowserSelectsCurrentPath(t *testing.T) {
 	}
 	m := New(application)
 	m.showSettings = true
-	m.settings = newSettingsState(application.Config)
+	m.settings = newSettingsState(application.ActiveConfigSnapshot())
 	m.settings.musicDirs = []string{root}
 	m.settings.fields[settingsMusicDirs].value = root
 	updated, _ := m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
@@ -247,7 +248,7 @@ func TestSettingsMousePositionsTextCursor(t *testing.T) {
 	m := New(application)
 	m.width, m.height = 100, 35
 	m.showSettings = true
-	m.settings = newSettingsState(application.Config)
+	m.settings = newSettingsState(application.ActiveConfigSnapshot())
 	_ = m.renderSettings()
 	var target settingsHitbox
 	for _, box := range m.settings.hitboxes {

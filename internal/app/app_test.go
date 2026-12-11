@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"music/internal/config"
@@ -98,8 +99,8 @@ func TestAppInitAndScanning(t *testing.T) {
 		application.Player.EnableMockForTests()
 	}
 
-	if application.Config.DefaultVolume != 75 {
-		t.Errorf("expected volume 75, got %d", application.Config.DefaultVolume)
+	if application.config.DefaultVolume != 75 {
+		t.Errorf("expected volume 75, got %d", application.config.DefaultVolume)
 	}
 
 	track := library.Track{ID: "t1", Title: "Test Track", Duration: 120, IsAvailable: true}
@@ -138,7 +139,7 @@ func TestSaveSettingsKeepsTokenOutOfConfiguration(t *testing.T) {
 	application.ConfigRepo = config.NewRepository(configPath)
 	application.Secrets = secrets.NewVault(vaultPath, &testDEKCache{})
 
-	current := application.Config
+	current := application.config
 	next := *current
 	next.ConfigPath = configPath
 	next.ListenBrainzEnabled = false
@@ -192,10 +193,10 @@ func TestSaveSettingsRollsTokenBackWhenConfigWriteFails(t *testing.T) {
 	if err := application.Secrets.SetWithPassphrase(context.Background(), secrets.ListenBrainzTokenName, oldPayload, []byte(oldPass)); err != nil {
 		t.Fatal(err)
 	}
-	application.Config.ListenBrainzTokenConfigured = true
+	application.config.ListenBrainzTokenConfigured = true
 	application.savedConfig.ListenBrainzTokenConfigured = true
 
-	next := *application.Config
+	next := *application.config
 	next.ListenBrainzEnabled = false
 	newToken := "replacement-token"
 	newPass := "replacement-passphrase"
@@ -244,8 +245,8 @@ func TestSaveSettingsAllowsUnrelatedEditsAndRecoveryWhileVaultLocked(t *testing.
 	if !application.NeedsVaultUnlock() || !application.IsVaultLocked() {
 		t.Fatalf("expected locked vault on startup without keyring, status=%s", application.VaultStatus())
 	}
-	if diag := application.ListenBrainz.Diagnostics(); diag.State != listenbrainz.StateLocked {
-		t.Fatalf("expected ListenBrainz StateLocked, got %s", diag.State)
+	if diag, ok := application.ListenBrainzDiagnostics(); !ok || diag.State != listenbrainz.StateLocked {
+		t.Fatalf("expected ListenBrainz StateLocked, got ok=%v state=%s", ok, diag.State)
 	}
 
 	// Saving unrelated settings (volume) must succeed even while locked.
@@ -561,5 +562,131 @@ func TestFailedSaveSettingsDoesNotMutateOrClearKeyringCache(t *testing.T) {
 	cred, err := secrets.DecodeListenBrainzCredential(stored)
 	if err != nil || cred.Token != token {
 		t.Fatalf("expected rolled-back token %q, got %+v (err=%v)", token, cred, err)
+	}
+}
+
+func TestSaveSettingsValidatesListenBrainzOriginSentinels(t *testing.T) {
+	application := newSettingsTestApp(t)
+	defer application.Close()
+
+	var settingsErr *SettingsError
+	httpCfg := *application.SettingsSnapshot()
+	httpCfg.ListenBrainzAPIURL = "http://api.listenbrainz.org"
+	err := application.SaveSettings(&httpCfg, nil, nil)
+	if !errors.As(err, &settingsErr) || settingsErr.Code != SettingsErrLBHTTPS {
+		t.Fatalf("expected SettingsErrLBHTTPS for remote HTTP URL, got %v", err)
+	}
+
+	userInfoCfg := *application.SettingsSnapshot()
+	userInfoCfg.ListenBrainzAPIURL = "https://user:pass@api.listenbrainz.org"
+	err = application.SaveSettings(&userInfoCfg, nil, nil)
+	if !errors.As(err, &settingsErr) || settingsErr.Code != SettingsErrLBURL {
+		t.Fatalf("expected SettingsErrLBURL for userinfo URL, got %v", err)
+	}
+
+	token := "dummy-token"
+	_, err = application.TestListenBrainzConnection(context.Background(), "http://api.listenbrainz.org", &token)
+	if !errors.As(err, &settingsErr) || settingsErr.Code != SettingsErrLBHTTPS {
+		t.Fatalf("expected SettingsErrLBHTTPS from TestListenBrainzConnection, got %v", err)
+	}
+}
+
+func TestListenBrainzFacadeHandlesNilService(t *testing.T) {
+	application := newSettingsTestApp(t)
+	defer application.Close()
+
+	application.mu.Lock()
+	old := application.listenBrainz
+	application.listenBrainz = nil
+	application.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+
+	if application.IsCurrentTrackScrobbled() {
+		t.Fatal("expected IsCurrentTrackScrobbled == false when listenBrainz is nil")
+	}
+	if _, ok := application.ListenBrainzDiagnostics(); ok {
+		t.Fatal("expected ListenBrainzDiagnostics ok == false when listenBrainz is nil")
+	}
+	if application.SyncListenBrainz() {
+		t.Fatal("expected SyncListenBrainz == false when listenBrainz is nil")
+	}
+	if count, ok, err := application.RetryFailedScrobbles(); count != 0 || ok || err != nil {
+		t.Fatalf("expected (0, false, nil) from RetryFailedScrobbles, got (%d, %v, %v)", count, ok, err)
+	}
+}
+
+func TestUnlockVaultConcurrentWithReadersAndClose(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"valid":true,"user_name":"listener"}`))
+	}))
+	defer server.Close()
+
+	tmp := t.TempDir()
+	configPath := filepath.Join(tmp, "config.toml")
+	vaultPath := filepath.Join(tmp, "secrets.v2")
+	settings := &config.FileConfig{
+		Library:      config.LibrarySettings{MusicDirs: []string{tmp}, DatabasePath: filepath.Join(tmp, "music.db")},
+		Player:       config.PlayerSettings{MpvPath: "missing-mpv", DefaultVolume: 80},
+		ListenBrainz: config.ListenSettings{Enabled: true, APIURL: server.URL, TokenConfigured: true},
+	}
+	if err := config.NewRepository(configPath).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := secrets.EncodeListenBrainzCredential("concurrent-token", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.NewVault(vaultPath, nil).SetWithPassphrase(context.Background(), secrets.ListenBrainzTokenName, payload, []byte("concurrent-pass")); err != nil {
+		t.Fatal(err)
+	}
+
+	application, err := NewApp(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	application.Player.EnableMockForTests()
+
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					_ = application.NoColor()
+					_ = application.Shortcut("play_pause")
+					_ = application.LyricsOffsetMs()
+					_ = application.CoverCacheDir()
+					_ = application.Messages()
+					_ = application.IsCurrentTrackScrobbled()
+					_, _ = application.ListenBrainzDiagnostics()
+					_ = application.SyncListenBrainz()
+				}
+			}
+		}()
+	}
+
+	var unlockWG sync.WaitGroup
+	unlockWG.Add(1)
+	go func() {
+		defer unlockWG.Done()
+		_ = application.UnlockVault(context.Background(), []byte("concurrent-pass"))
+	}()
+
+	application.Close()
+	unlockWG.Wait()
+	close(stopReaders)
+	wg.Wait()
+
+	if err := application.UnlockVault(context.Background(), []byte("concurrent-pass")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after Close, got %v", err)
 	}
 }

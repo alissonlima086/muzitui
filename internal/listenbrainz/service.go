@@ -28,10 +28,6 @@ type diagnosticStorage interface {
 	RecordListenBrainzDiagnostic(level, event, message string) error
 }
 
-type sessionStorage interface {
-	RecordPlaybackSession(session library.PlaybackSession) error
-}
-
 // ServiceState is the externally visible ListenBrainz lifecycle state.
 type ServiceState string
 
@@ -59,35 +55,30 @@ type Diagnostic struct {
 
 // Service manages the ListenBrainz client, scrobbling criteria, and background sync.
 type Service struct {
-	mu                     sync.Mutex
-	syncMu                 sync.Mutex
-	lifecycleMu            sync.Mutex
-	wg                     sync.WaitGroup
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	closed                 bool
-	startOnce              sync.Once
-	revalidate             chan struct{}
-	client                 *Client
-	storage                StorageInterface
-	enabled                bool
-	username               string
-	isValid                bool
-	statusMsg              string
-	state                  ServiceState
-	lastValidation         time.Time
-	nextValidation         time.Time
-	validationFailures     int
-	lastSync               time.Time
-	lastPlayingNow         time.Time
-	lastListen             time.Time
-	lastSubmissionError    string
-	currentTrack           *library.Track
-	sessionID              string
-	trackStart             time.Time
-	scrobbled              bool
-	effectiveListeningTime float64
-	lastPosition           float64
+	mu                  sync.Mutex
+	syncMu              sync.Mutex
+	lifecycleMu         sync.Mutex
+	wg                  sync.WaitGroup
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	closed              bool
+	startOnce           sync.Once
+	revalidate          chan struct{}
+	client              *Client
+	storage             StorageInterface
+	enabled             bool
+	username            string
+	isValid             bool
+	statusMsg           string
+	state               ServiceState
+	lastValidation      time.Time
+	nextValidation      time.Time
+	validationFailures  int
+	lastSync            time.Time
+	lastPlayingNow      time.Time
+	lastListen          time.Time
+	lastSubmissionError string
+	playingNowTrack     *library.Track
 }
 
 // NewService creates a new ListenBrainz Service.
@@ -165,8 +156,8 @@ func (s *Service) validate() (time.Duration, bool) {
 		s.statusMsg = fmt.Sprintf("Conectado como %s", username)
 		s.validationFailures = 0
 		s.nextValidation = now.Add(30 * time.Minute)
-		if s.currentTrack != nil {
-			trackCopy := *s.currentTrack
+		if s.playingNowTrack != nil {
+			trackCopy := *s.playingNowTrack
 			currentTrack = &trackCopy
 		}
 		s.mu.Unlock()
@@ -265,39 +256,53 @@ func (s *Service) launch(fn func()) bool {
 	return true
 }
 
-// OnTrackStarted is called when a new track starts playing.
-func (s *Service) OnTrackStarted(track *library.Track) {
+// NotifyPlayingNow stores a copy of the active track and sends a playing_now
+// notification asynchronously when the service is enabled and validated.
+// When startup validation is still in flight, Start submits it once online.
+func (s *Service) NotifyPlayingNow(track *library.Track) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Own an immutable-at-the-boundary copy. Callers and asynchronous HTTP
-	// requests must never share the mutable session track.
-	if track != nil {
-		trackCopy := *track
-		s.currentTrack = &trackCopy
-	} else {
-		s.currentTrack = nil
-	}
-	s.trackStart = time.Now()
-	if track != nil {
-		s.sessionID = fmt.Sprintf("%d-%s", s.trackStart.UnixNano(), track.ID)
-	} else {
-		s.sessionID = ""
-	}
-	s.scrobbled = false
-	s.effectiveListeningTime = 0
-	s.lastPosition = 0
-
-	if !s.enabled || !s.client.IsConfigured() || track == nil {
+	if track == nil {
+		s.playingNowTrack = nil
 		return
 	}
+	trackCopy := *track
+	s.playingNowTrack = &trackCopy
 
-	// Send playing_now asynchronously. When startup validation is still in
-	// flight, Start will submit the current track immediately after validation.
-	playingNowTrack := *s.currentTrack
+	if !s.enabled || s.client == nil || !s.client.IsConfigured() || s.state == StateLocked {
+		return
+	}
 	if s.isValid {
+		playingNowTrack := trackCopy
 		s.launch(func() { s.sendPlayingNow(&playingNowTrack) })
 	}
+}
+
+// ClearPlayingNow clears any pending playing_now track.
+func (s *Service) ClearPlayingNow() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.playingNowTrack = nil
+}
+
+// EnqueueScrobble persists an eligible scrobble entry and schedules sync when
+// remote scrobbling is enabled and unlocked.
+func (s *Service) EnqueueScrobble(entry *library.ScrobbleEntry) (bool, error) {
+	if entry == nil || s.storage == nil {
+		return false, nil
+	}
+	s.mu.Lock()
+	canScrobble := s.enabled && s.client != nil && s.client.IsConfigured() && s.state != StateLocked
+	s.mu.Unlock()
+	if !canScrobble {
+		return false, nil
+	}
+	if err := s.storage.EnqueueScrobble(entry); err != nil {
+		return false, err
+	}
+	s.launch(s.Sync)
+	return true, nil
 }
 
 func (s *Service) sendPlayingNow(track *library.Track) {
@@ -324,172 +329,6 @@ func (s *Service) sendPlayingNow(track *library.Track) {
 	}
 	s.lastPlayingNow = time.Now()
 	s.lastSubmissionError = ""
-}
-
-// UpdateTrackDuration updates current track duration if it was previously unknown (<= 0).
-func (s *Service) UpdateTrackDuration(duration float64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.currentTrack != nil && s.currentTrack.Duration <= 0 && duration > 0 {
-		s.currentTrack.Duration = duration
-	}
-}
-
-// OnPositionUpdate checks if currently playing track has met scrobble eligibility criteria.
-// It accumulates effective playback time only when playing monotonically, ignoring seeks and pauses.
-func (s *Service) OnPositionUpdate(position float64, isPlaying ...bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.currentTrack == nil || s.scrobbled {
-		return
-	}
-
-	playing := true
-	if len(isPlaying) > 0 {
-		playing = isPlaying[0]
-	}
-
-	if !playing {
-		// Paused: do not count time, but update lastPosition so resuming doesn't register as a jump
-		s.lastPosition = position
-		return
-	}
-
-	// Calculate progression delta
-	delta := position - s.lastPosition
-	// Normal forward playback between 0 and 2.0s is accumulated
-	if delta > 0 && delta < 2.0 {
-		s.effectiveListeningTime += delta
-	}
-	s.lastPosition = position
-
-	// Eligibility policy:
-	// 1. Duration must be at least 30s
-	dur := s.currentTrack.Duration
-	if dur < 30 {
-		return
-	}
-
-	// 2. Played at least 50% or 4 minutes (240s)
-	threshold := dur * 0.5
-	if threshold > 240 {
-		threshold = 240
-	}
-
-	if s.effectiveListeningTime >= threshold {
-		if !s.enabled || !s.client.IsConfigured() {
-			return
-		}
-		entry := &library.ScrobbleEntry{
-			TrackID:             s.currentTrack.ID,
-			TrackTitle:          s.currentTrack.Title,
-			ArtistName:          s.currentTrack.ArtistName,
-			AlbumTitle:          s.currentTrack.AlbumTitle,
-			Duration:            s.currentTrack.Duration,
-			MusicBrainzTrackID:  s.currentTrack.MusicBrainzTrackID,
-			MusicBrainzArtistID: s.currentTrack.MusicBrainzArtistID,
-			MusicBrainzAlbumID:  s.currentTrack.MusicBrainzAlbumID,
-			ListenedAt:          s.trackStart.Unix(),
-			Status:              library.ScrobbleStatusPending,
-			SessionID:           s.sessionID,
-		}
-
-		if err := s.storage.EnqueueScrobble(entry); err == nil {
-			s.scrobbled = true
-			s.launch(s.Sync)
-		}
-	}
-}
-
-// OnTrackFinished is called when track playback finishes (EOF).
-// If the track met the listening threshold or completed playback and hasn't been scrobbled yet,
-// it triggers scrobbling as a completion fallback.
-func (s *Service) OnTrackFinished(track *library.Track, position float64, duration float64) {
-	s.OnTrackEnded(track, position, duration, "eof")
-}
-
-// OnTrackEnded finalizes the shared playback session for EOF, stop, skip,
-// replacement, playback error, or application shutdown.
-func (s *Service) OnTrackEnded(track *library.Track, position float64, duration float64, reason string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if track == nil || s.sessionID == "" {
-		return
-	}
-	if store, ok := s.storage.(sessionStorage); ok {
-		session := library.PlaybackSession{
-			ID:               s.sessionID,
-			Track:            *track,
-			StartedAt:        s.trackStart.Unix(),
-			EndedAt:          time.Now().Unix(),
-			DurationListened: s.effectiveListeningTime,
-			EndReason:        reason,
-		}
-		if err := store.RecordPlaybackSession(session); err != nil {
-			s.recordDiagnostic("error", "history_commit_failed", err.Error())
-		}
-	}
-	if !s.enabled || !s.client.IsConfigured() || s.scrobbled {
-		s.sessionID = ""
-		return
-	}
-
-	// Update duration if provided
-	if duration > 0 && s.currentTrack != nil {
-		s.currentTrack.Duration = duration
-	}
-
-	dur := 0.0
-	if s.currentTrack != nil && s.currentTrack.Duration > 0 {
-		dur = s.currentTrack.Duration
-	} else if duration > 0 {
-		dur = duration
-	} else if track.Duration > 0 {
-		dur = track.Duration
-	}
-
-	// Eligibility rules:
-	// 1. Must be at least 30s
-	if dur < 30 {
-		return
-	}
-
-	// 2. Threshold is 50% or 4 min (240s)
-	threshold := dur * 0.5
-	if threshold > 240 {
-		threshold = 240
-	}
-
-	// Check if either effective listening time reached threshold,
-	// or the final reported position reached threshold (e.g. at least 50% or near end)
-	if s.effectiveListeningTime >= threshold || position >= threshold {
-		listenedAt := s.trackStart.Unix()
-		if s.trackStart.IsZero() {
-			listenedAt = time.Now().Unix()
-		}
-		entry := &library.ScrobbleEntry{
-			TrackID:             track.ID,
-			TrackTitle:          track.Title,
-			ArtistName:          track.ArtistName,
-			AlbumTitle:          track.AlbumTitle,
-			Duration:            dur,
-			MusicBrainzTrackID:  track.MusicBrainzTrackID,
-			MusicBrainzArtistID: track.MusicBrainzArtistID,
-			MusicBrainzAlbumID:  track.MusicBrainzAlbumID,
-			ListenedAt:          listenedAt,
-			Status:              library.ScrobbleStatusPending,
-			SessionID:           s.sessionID,
-		}
-
-		if err := s.storage.EnqueueScrobble(entry); err == nil {
-			s.scrobbled = true
-			s.launch(s.Sync)
-		}
-	}
-	s.sessionID = ""
 }
 
 // Sync attempts to send pending scrobbles to ListenBrainz.
@@ -652,45 +491,56 @@ func (s *Service) workerLoop() {
 // Status returns current service status message without revealing the token.
 func (s *Service) Status() string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	enabled := s.enabled
+	svcState := s.state
+	statusMsg := s.statusMsg
+	isValid := s.isValid
+	username := s.username
+	lastSync := s.lastSync
+	lastListen := s.lastListen
+	lastPlayingNow := s.lastPlayingNow
+	lastSubmissionError := s.lastSubmissionError
+	client := s.client
+	storage := s.storage
+	s.mu.Unlock()
 
-	if !s.enabled {
+	if !enabled {
 		return "Desativado nas configurações"
 	}
-	if s.state == StateLocked {
-		return s.statusMsg
+	if svcState == StateLocked {
+		return statusMsg
 	}
-	if !s.client.IsConfigured() {
+	if client == nil || !client.IsConfigured() {
 		return "Ativado, mas token protegido não configurado"
 	}
 
 	var state string
-	if s.isValid && s.username != "" {
-		state = fmt.Sprintf("Conectado como %s", s.username)
+	if isValid && username != "" {
+		state = fmt.Sprintf("Conectado como %s", username)
 	} else {
-		state = s.statusMsg
+		state = statusMsg
 	}
 
 	pendingCount := 0
-	if s.storage != nil {
-		if count, err := s.storage.GetPendingScrobblesCount(); err == nil {
+	if storage != nil {
+		if count, err := storage.GetPendingScrobblesCount(); err == nil {
 			pendingCount = count
 		}
 	}
 
 	lastSyncStr := "nunca"
-	if !s.lastSync.IsZero() {
-		lastSyncStr = s.lastSync.Format("15:04:05")
+	if !lastSync.IsZero() {
+		lastSyncStr = lastSync.Format("15:04:05")
 	}
 
 	submission := "nenhum envio confirmado"
-	if !s.lastListen.IsZero() {
-		submission = "último scrobble: " + s.lastListen.Format("15:04:05")
-	} else if !s.lastPlayingNow.IsZero() {
-		submission = "playing_now enviado: " + s.lastPlayingNow.Format("15:04:05")
+	if !lastListen.IsZero() {
+		submission = "último scrobble: " + lastListen.Format("15:04:05")
+	} else if !lastPlayingNow.IsZero() {
+		submission = "playing_now enviado: " + lastPlayingNow.Format("15:04:05")
 	}
-	if s.lastSubmissionError != "" {
-		submission = "erro: " + s.lastSubmissionError
+	if lastSubmissionError != "" {
+		submission = "erro: " + lastSubmissionError
 	}
 
 	return fmt.Sprintf("%s | Pendentes: %d | Último sync: %s | %s", state, pendingCount, lastSyncStr, submission)
@@ -714,18 +564,4 @@ func (s *Service) Diagnostics() Diagnostic {
 		d.Pending, _ = s.storage.GetPendingScrobblesCount()
 	}
 	return d
-}
-
-// EffectiveListeningTime returns current effective listening seconds for the active track.
-func (s *Service) EffectiveListeningTime() float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.effectiveListeningTime
-}
-
-// IsScrobbled returns true if the current playback session has already triggered a scrobble.
-func (s *Service) IsScrobbled() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.scrobbled
 }

@@ -19,7 +19,6 @@ import (
 
 	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/image/draw"
 
 	"music/internal/i18n"
@@ -137,6 +136,7 @@ func (cm *CoverManager) ClearCmd() tea.Cmd {
 	cm.generation++
 	wasDisplayed := cm.isDisplayed
 	cm.isDisplayed = false
+	cm.isLoading = false
 	cm.activePath = ""
 	cm.mu.Unlock()
 
@@ -154,6 +154,7 @@ func (cm *CoverManager) ForceClearCmd() tea.Cmd {
 	cm.mu.Lock()
 	cm.generation++
 	cm.isDisplayed = false
+	cm.isLoading = false
 	cm.activePath = ""
 	cm.mu.Unlock()
 
@@ -174,11 +175,11 @@ func ClearTerminalCover() {
 
 // LoadCoverCmd generates an asynchronous tea.Cmd to process and transmit the album cover immediately.
 func (cm *CoverManager) LoadCoverCmd(coverPath string, row, col, cellCols, cellRows int) tea.Cmd {
-	return cm.DebouncedLoadCoverCmd(coverPath, row, col, cellCols, cellRows, 0, 0, nil)
+	return cm.DebouncedLoadCoverCmd(coverPath, row, col, cellCols, cellRows, 0)
 }
 
 // DebouncedLoadCoverCmd generates an asynchronous tea.Cmd with debouncing to avoid redundant image processing and premature placement during rapid window resizes.
-func (cm *CoverManager) DebouncedLoadCoverCmd(coverPath string, row, col, cellCols, cellRows int, counter uint64, debounce time.Duration, latestCounter *uint64) tea.Cmd {
+func (cm *CoverManager) DebouncedLoadCoverCmd(coverPath string, row, col, cellCols, cellRows int, debounce time.Duration) tea.Cmd {
 	if !IsKittySupported() || coverPath == "" {
 		return cm.ClearCmd()
 	}
@@ -192,16 +193,14 @@ func (cm *CoverManager) DebouncedLoadCoverCmd(coverPath string, row, col, cellCo
 	return func() tea.Msg {
 		defer func() {
 			cm.mu.Lock()
-			cm.isLoading = false
+			if cm.generation == gen {
+				cm.isLoading = false
+			}
 			cm.mu.Unlock()
 		}()
 
 		if debounce > 0 {
 			time.Sleep(debounce)
-		}
-
-		if latestCounter != nil && *latestCounter != counter {
-			return nil // Obsoleted by newer resize event
 		}
 
 		if cm.Generation() > gen {
@@ -542,29 +541,4 @@ func TextCoverBox(albumTitle, artistName string, year, trackCount int, durationS
 	line4 := fmt.Sprintf("│  %-10s  %s│", msg.CardInfoLabel, padToWidth(meta, valW))
 
 	return strings.Join([]string{topBorder, line1, line2, line3, line4, botBorder}, "\n")
-}
-
-func padToWidth(s string, targetWidth int) string {
-	w := ansi.StringWidth(s)
-	if w >= targetWidth {
-		return truncateToWidth(s, targetWidth)
-	}
-	return s + strings.Repeat(" ", targetWidth-w)
-}
-
-func truncateToWidth(s string, maxWidth int) string {
-	if maxWidth <= 0 {
-		return ""
-	}
-	if ansi.StringWidth(s) <= maxWidth {
-		return s
-	}
-	if maxWidth <= 3 {
-		return ansi.Truncate(s, maxWidth, "")
-	}
-	return ansi.Truncate(s, maxWidth, "...")
-}
-
-func truncateString(s string, maxLen int) string {
-	return truncateToWidth(s, maxLen)
 }
