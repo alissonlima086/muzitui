@@ -436,6 +436,10 @@ func (cm *CoverManager) buildKittySequence(pngData []byte, row, col, cellCols, c
 
 // RenderPlaceholder reserves grid space in the layout for the Kitty image, with album info next to it.
 func (cm *CoverManager) RenderPlaceholder(cellCols, cellRows int, albumTitle, artistName string, year, trackCount int, durationStr string, maxInfoWidth ...int) string {
+	return cm.renderPlaceholder(cellCols, cellRows, albumTitle, artistName, year, trackCount, durationStr, false, maxInfoWidth...)
+}
+
+func (cm *CoverManager) renderPlaceholder(cellCols, cellRows int, albumTitle, artistName string, year, trackCount int, durationStr string, isFavorite bool, maxInfoWidth ...int) string {
 	albumTitle = displayText(albumTitle)
 	artistName = displayText(artistName)
 	// Create an empty cell box with border
@@ -455,7 +459,13 @@ func (cm *CoverManager) RenderPlaceholder(cellCols, cellRows int, albumTitle, ar
 	}
 
 	msg := i18n.T()
-	titleText := truncateToWidth(albumTitle, infoW)
+	titleAvailW := infoW
+	favPrefix := ""
+	if isFavorite {
+		titleAvailW = max(1, infoW-2)
+		favPrefix = lipgloss.NewStyle().Foreground(ColorDanger).Bold(true).Render("♥ ")
+	}
+	titleText := truncateToWidth(albumTitle, titleAvailW)
 	artistText := truncateToWidth(msg.CardArtistLabel+" "+artistName, infoW)
 	yearStrText := fmt.Sprintf(msg.CardYearLabel, year)
 	metaText := truncateToWidth(fmt.Sprintf(msg.CardMetaText, trackCount, durationStr), infoW)
@@ -466,7 +476,7 @@ func (cm *CoverManager) RenderPlaceholder(cellCols, cellRows int, albumTitle, ar
 	}
 	hintsText = truncateToWidth(hintsText, infoW)
 
-	title := AppTitleStyle.Render(titleText)
+	title := AppTitleStyle.Render(favPrefix + titleText)
 	artist := SelectedItemStyle.Render(artistText)
 	yearStr := SubtitleStyle.Render(yearStrText)
 	meta := SubtitleStyle.Render(metaText)
@@ -483,6 +493,10 @@ func (cm *CoverManager) RenderPlaceholder(cellCols, cellRows int, albumTitle, ar
 
 // TextCoverBox renders an aesthetic ASCII/Unicode album card fallback for incompatible terminals or small screens.
 func TextCoverBox(albumTitle, artistName string, year, trackCount int, durationStr string, maxWidth ...int) string {
+	return textCoverBox(albumTitle, artistName, year, trackCount, durationStr, false, maxWidth...)
+}
+
+func textCoverBox(albumTitle, artistName string, year, trackCount int, durationStr string, isFavorite bool, maxWidth ...int) string {
 	albumTitle = displayText(albumTitle)
 	artistName = displayText(artistName)
 	msg := i18n.T()
@@ -522,9 +536,16 @@ func TextCoverBox(albumTitle, artistName string, year, trackCount int, durationS
 	topBorder := fmt.Sprintf("┌%s┐", borderHoriz)
 	botBorder := fmt.Sprintf("└%s┘", borderHoriz)
 
+	favTitle := albumTitle
+	coverCompactTag := "[♫ COVER] "
+	if isFavorite {
+		favTitle = "♥ " + albumTitle
+		coverCompactTag = "[♥ COVER] "
+	}
+
 	// Ultra-compact 3-line format for very small screens
 	if boxW < 36 {
-		line1 := fmt.Sprintf("│ %s │", padToWidth("[♫ COVER] "+albumTitle, innerW-2))
+		line1 := fmt.Sprintf("│ %s │", padToWidth(coverCompactTag+albumTitle, innerW-2))
 		line2 := fmt.Sprintf("│ %s │", padToWidth(artistName+yearStr, innerW-2))
 		line3 := fmt.Sprintf("│ %s │", padToWidth(meta, innerW-2))
 		return strings.Join([]string{topBorder, line1, line2, line3, botBorder}, "\n")
@@ -536,7 +557,7 @@ func TextCoverBox(albumTitle, artistName string, year, trackCount int, durationS
 	}
 
 	line1 := fmt.Sprintf("│  [ ♫ COVER ] %s│", padToWidth(albumTitle+yearStr, valW))
-	line2 := fmt.Sprintf("│  %-10s  %s│", msg.CardAlbumLabel, padToWidth(albumTitle, valW))
+	line2 := fmt.Sprintf("│  %-10s  %s│", msg.CardAlbumLabel, padToWidth(favTitle, valW))
 	line3 := fmt.Sprintf("│  %-10s  %s│", msg.CardArtistLabel, padToWidth(artistName, valW))
 	line4 := fmt.Sprintf("│  %-10s  %s│", msg.CardInfoLabel, padToWidth(meta, valW))
 

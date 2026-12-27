@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 
 	"charm.land/lipgloss/v2"
 
@@ -32,11 +33,29 @@ func (m Model) mainHeightWithoutInput() int {
 	return max(6, m.height-1-6) // Header and player bar.
 }
 
-func contentListHeight(mainHeight, albumCardHeight int) int {
+func contentListHeight(mainHeight, albumCardHeight int, extraHeaderLines ...int) int {
 	if albumCardHeight > 0 {
 		mainHeight -= albumCardHeight + 2
 	}
-	return max(2, mainHeight-4)
+	extra := 0
+	if len(extraHeaderLines) > 0 && extraHeaderLines[0] > 0 {
+		extra = extraHeaderLines[0]
+	}
+	return max(2, mainHeight-4-extra)
+}
+
+func (m Model) currentContentListHeight(mainHeight, albumCardHeight int) int {
+	return contentListHeight(mainHeight, albumCardHeight)
+}
+
+func (m Model) albumArtistDisplay(alb library.Album) string {
+	if alb.ArtistID == "" || library.IsVariousArtists(alb.ArtistName) || strings.TrimSpace(alb.ArtistName) == "" {
+		if m.i18n != nil && m.i18n.VariousArtists != "" {
+			return m.i18n.VariousArtists
+		}
+		return "Various Artists"
+	}
+	return alb.ArtistName
 }
 
 func playerMetaRight(st player.Status, msg *i18n.Messages, scrobbled bool) (volTag, metaRight string) {
@@ -78,6 +97,8 @@ func (m Model) renderAlbumCardBox(width int) string {
 		return ""
 	}
 	alb := m.selectedAlbum
+	artistDisplay := m.albumArtistDisplay(*alb)
+	isFav := m.isFavoriteAlbum(alb.ID)
 	durationStr := library.FormatDuration(alb.Duration)
 	_, _, cellCols, cellRows := m.getCoverLayout()
 
@@ -91,9 +112,9 @@ func (m Model) renderAlbumCardBox(width int) string {
 		if availInfoW < 20 {
 			availInfoW = 20
 		}
-		return m.coverManager.RenderPlaceholder(cellCols, cellRows, alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availInfoW)
+		return m.coverManager.renderPlaceholder(cellCols, cellRows, alb.Title, artistDisplay, alb.Year, alb.TrackCount, durationStr, isFav, availInfoW)
 	}
-	return TextCoverBox(alb.Title, alb.ArtistName, alb.Year, alb.TrackCount, durationStr, availBoxWidth)
+	return textCoverBox(alb.Title, artistDisplay, alb.Year, alb.TrackCount, durationStr, isFav, availBoxWidth)
 }
 
 // getAlbumCardHeight calculates the exact line height of the album card box.

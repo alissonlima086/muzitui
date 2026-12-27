@@ -61,7 +61,7 @@ func TestMigratePrototypeSchemaRemovesRemoteMockMetadata(t *testing.T) {
 		}
 	}
 	var version int
-	if err := storage.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 9 {
+	if err := storage.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 10 {
 		t.Fatalf("migration version = %d, err = %v", version, err)
 	}
 }
@@ -397,7 +397,7 @@ func TestMigrationMatrixRejectsGapsAndNewerDatabases(t *testing.T) {
 		mutate string
 	}{
 		{name: "gap", mutate: `DELETE FROM schema_migrations WHERE version = 2`},
-		{name: "newer", mutate: `INSERT INTO schema_migrations(version, applied_at) VALUES (10, CURRENT_TIMESTAMP)`},
+		{name: "newer", mutate: `INSERT INTO schema_migrations(version, applied_at) VALUES (11, CURRENT_TIMESTAMP)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "matrix.db")
@@ -938,5 +938,426 @@ func TestMarkScrobbleFailureRespectsBackoffRegardlessOfTimezone(t *testing.T) {
 	}
 	if len(pending) != 1 || pending[0].ID != entry.ID {
 		t.Fatalf("expected 1 eligible scrobble after past JST retry time, got %+v", pending)
+	}
+}
+
+func TestMigration10ConsolidatesMultiArtistAlbumsAndChecksFK(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v9_migrate.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Downgrade schema state to simulate a pre-v10 database with duplicate multi-artist albums.
+	_, err = s.db.Exec(`PRAGMA foreign_keys = OFF`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.db.Exec(`
+		DROP INDEX IF EXISTS idx_albums_canonical_key;
+		DROP TABLE IF EXISTS favorite_albums;
+		DROP TABLE IF EXISTS favorite_artists;
+		DROP TABLE albums;
+		CREATE TABLE albums (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			artist_id TEXT REFERENCES artists(id) ON DELETE CASCADE,
+			artist_name TEXT,
+			year INTEGER DEFAULT 0,
+			cover_art_path TEXT,
+			track_count INTEGER DEFAULT 0,
+			duration REAL DEFAULT 0,
+			disc_count INTEGER DEFAULT 1,
+			is_single BOOLEAN DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			UNIQUE(title, artist_id)
+		);
+		DELETE FROM schema_migrations WHERE version = 10;
+
+		INSERT INTO artists (id, name, album_count, track_count, created_at, updated_at) VALUES
+			('art-1', 'Basta', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('art-2', 'Geoffplaysguitar', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('art-3', 'Queen', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('art-4', 'Foo Fighters', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+
+		-- Duplicate album rows for same OST folder: one has year=0/cover='', is_single=1; other has year=2023/cover, is_single=0.
+		INSERT INTO albums (id, title, artist_id, artist_name, year, cover_art_path, track_count, duration, disc_count, is_single, created_at, updated_at) VALUES
+			('alb-ost-1', 'Atomic Heart, Vol. 1', 'art-1', 'Basta', 0, '', 1, 180, 1, 1, '2025-01-01 00:00:00', CURRENT_TIMESTAMP),
+			('alb-ost-2', 'Atomic Heart, Vol. 1', 'art-2', 'Geoffplaysguitar', 2023, '/covers/atomic.jpg', 1, 220, 2, 0, '2025-01-02 00:00:00', CURRENT_TIMESTAMP),
+			('alb-gh-queen', 'Greatest Hits', 'art-3', 'Queen', 1981, '', 1, 200, 1, 0, '2025-01-03 00:00:00', CURRENT_TIMESTAMP),
+			('alb-gh-ff', 'Greatest Hits', 'art-4', 'Foo Fighters', 2009, '', 1, 210, 1, 0, '2025-01-04 00:00:00', CURRENT_TIMESTAMP);
+
+		INSERT INTO tracks (id, path, title, artist_id, artist_name, album_id, album_title, track_number, disc_number, year, duration, format, is_single, is_available, created_at, updated_at) VALUES
+			('trk-ost-1', '/music/OST/Atomic Heart, Vol. 1/01.flac', 'Track 1', 'art-1', 'Basta', 'alb-ost-1', 'Atomic Heart, Vol. 1', 1, 1, 2023, 180, 'flac', 0, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('trk-ost-2', '/music/OST/Atomic Heart, Vol. 1/02.flac', 'Track 2', 'art-2', 'Geoffplaysguitar', 'alb-ost-2', 'Atomic Heart, Vol. 1', 2, 1, 2023, 220, 'flac', 0, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('trk-gh-q', '/music/Queen/Greatest Hits/01.flac', 'Bohemian Rhapsody', 'art-3', 'Queen', 'alb-gh-queen', 'Greatest Hits', 1, 1, 1981, 200, 'flac', 0, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('trk-gh-ff', '/music/Foo Fighters/Greatest Hits/01.flac', 'Everlong', 'art-4', 'Foo Fighters', 'alb-gh-ff', 'Greatest Hits', 1, 1, 2009, 210, 'flac', 0, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen triggers migration 10 + verifySchema (including PRAGMA foreign_key_check).
+	migrated, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("migration 10 failed: %v", err)
+	}
+	defer migrated.Close()
+
+	// Reopening a second time must be idempotent.
+	if err := migrated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("idempotent reopen after migration 10 failed: %v", err)
+	}
+
+	albums, err := migrated.GetAlbums()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(albums) != 3 {
+		t.Fatalf("expected 3 albums (1 consolidated OST + 2 distinct Greatest Hits), got %d: %+v", len(albums), albums)
+	}
+
+	singles, err := migrated.GetSingles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(singles) != 0 {
+		t.Fatalf("expected 0 singles (is_single=0 must win over 1), got %+v", singles)
+	}
+
+	var ost *library.Album
+	for i := range albums {
+		if albums[i].Title == "Atomic Heart, Vol. 1" {
+			ost = &albums[i]
+		}
+	}
+	if ost == nil {
+		t.Fatal("consolidated Atomic Heart album not found")
+	}
+	if ost.TrackCount != 2 || ost.Duration != 400 {
+		t.Fatalf("unexpected consolidated OST stats: track_count=%d duration=%v", ost.TrackCount, ost.Duration)
+	}
+	if ost.Year != 2023 || ost.CoverArtPath != "/covers/atomic.jpg" || ost.IsSingle {
+		t.Fatalf("expected merged metadata (year=2023, cover, isSingle=false), got %+v", ost)
+	}
+	if ost.ArtistID != "" {
+		t.Fatalf("expected consolidated multi-artist album to have empty ArtistID (NULL), got %q", ost.ArtistID)
+	}
+
+	// Both participating artists see the consolidated album in GetAlbumsByArtist and album_count.
+	for _, artID := range []string{"art-1", "art-2"} {
+		artAlbs, err := migrated.GetAlbumsByArtist(artID)
+		if err != nil || len(artAlbs) != 1 || artAlbs[0].ID != ost.ID {
+			t.Fatalf("GetAlbumsByArtist(%s) = %+v, err=%v", artID, artAlbs, err)
+		}
+		art, err := migrated.GetArtist(artID)
+		if err != nil || art.AlbumCount != 1 {
+			t.Fatalf("expected artist %s album_count=1, got %+v, err=%v", artID, art, err)
+		}
+	}
+
+	// Tracks keep their individual artist IDs and names.
+	ostTracks, err := migrated.GetTracksByAlbum(ost.ID)
+	if err != nil || len(ostTracks) != 2 {
+		t.Fatalf("GetTracksByAlbum = %+v, err=%v", ostTracks, err)
+	}
+	if ostTracks[0].ArtistName == ostTracks[1].ArtistName {
+		t.Fatalf("expected individual track artists preserved, got %+v", ostTracks)
+	}
+
+	// Search returns Atomic Heart only once.
+	searchRes, err := migrated.Search("Atomic Heart", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	albumHits := 0
+	for _, r := range searchRes {
+		if r.EntityType == "album" {
+			albumHits++
+		}
+	}
+	if albumHits != 1 {
+		t.Fatalf("expected 1 album hit in Search, got %d", albumHits)
+	}
+
+	// Ensure UNIQUE index on canonical_key blocks NULL-artist_id duplicates.
+	_, err = migrated.db.Exec(`
+		INSERT INTO albums (id, title, artist_id, artist_name, canonical_key, created_at, updated_at)
+		VALUES ('dup-test', 'Atomic Heart, Vol. 1', NULL, 'Various Artists', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+	`, "dir:/music/OST/Atomic Heart, Vol. 1\x00atomic heart, vol. 1")
+	if err == nil {
+		t.Fatal("expected UNIQUE index on albums.canonical_key to reject duplicate NULL-artist_id album")
+	}
+}
+
+func TestApplyScanBatchMultiArtistConsolidation(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "multi_artist_batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	tracks := []*library.Track{
+		{
+			Path:         "/music/OST/Atomic Heart, Vol. 1/01.flac",
+			Title:        "Komarovo",
+			ArtistName:   "Igor Sklyar",
+			AlbumTitle:   "Atomic Heart, Vol. 1",
+			AlbumArtist:  "",
+			TrackNumber:  1,
+			DiscNumber:   1,
+			Year:         2023,
+			Duration:     195,
+			CoverArtPath: "/covers/ah1.jpg",
+			Format:       "flac",
+			IsSingle:     false,
+		},
+		{
+			Path:        "/music/OST/Atomic Heart, Vol. 1/02.flac",
+			Title:       "Trava u Doma",
+			ArtistName:  "Zemlyane",
+			AlbumTitle:  "Atomic Heart, Vol. 1",
+			AlbumArtist: "Various Artists",
+			TrackNumber: 2,
+			DiscNumber:  1,
+			Year:        2023,
+			Duration:    215,
+			Format:      "flac",
+			IsSingle:    true, // must not overwrite is_single=0
+		},
+	}
+	if err := s.ApplyScanBatch(tracks); err != nil {
+		t.Fatalf("ApplyScanBatch failed: %v", err)
+	}
+	if err := s.FinalizeScan([]string{tracks[0].Path, tracks[1].Path}); err != nil {
+		t.Fatalf("FinalizeScan failed: %v", err)
+	}
+
+	albums, err := s.GetAlbums()
+	if err != nil || len(albums) != 1 {
+		t.Fatalf("expected 1 consolidated album, got %d (%+v), err=%v", len(albums), albums, err)
+	}
+	alb := albums[0]
+	if alb.TrackCount != 2 || alb.Duration != 410 || alb.ArtistID != "" || alb.IsSingle {
+		t.Fatalf("unexpected consolidated album: %+v", alb)
+	}
+
+	singles, err := s.GetSingles()
+	if err != nil || len(singles) != 0 {
+		t.Fatalf("expected 0 singles, got %+v, err=%v", singles, err)
+	}
+
+	artists, err := s.GetArtists()
+	if err != nil || len(artists) != 2 {
+		t.Fatalf("expected 2 real artists (no synthetic Various Artists), got %+v, err=%v", artists, err)
+	}
+	for _, a := range artists {
+		if library.IsVariousArtists(a.Name) {
+			t.Fatalf("unexpected synthetic Various Artists entry in artists table: %+v", a)
+		}
+		if a.AlbumCount != 1 {
+			t.Fatalf("expected artist %s album_count=1, got %d", a.Name, a.AlbumCount)
+		}
+		byArt, err := s.GetAlbumsByArtist(a.ID)
+		if err != nil || len(byArt) != 1 || byArt[0].ID != alb.ID {
+			t.Fatalf("GetAlbumsByArtist(%s) = %+v, err=%v", a.Name, byArt, err)
+		}
+	}
+}
+
+func TestFavoriteAlbumsAndArtistsCRUDMigrationAndOfflinePreservation(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "fav_entities.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	artCanon, err := s.UpsertArtist("Dianne")
+	if err != nil {
+		t.Fatal(err)
+	}
+	artFeat, err := s.UpsertArtist("Dianne feat. Arjen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alb1, err := s.UpsertAlbum("Soul Collector", artCanon.ID, artCanon.Name, 2024, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alb2, err := s.UpsertAlbum("Soul Collector", artFeat.ID, artFeat.Name, 2024, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trk := &library.Track{
+		Path:       "/music/dianne/soul/01.flac",
+		Title:      "Soul Collector",
+		ArtistID:   artFeat.ID,
+		ArtistName: artFeat.Name,
+		AlbumID:    alb2.ID,
+		AlbumTitle: alb2.Title,
+		Duration:   240,
+	}
+	if err := s.UpsertTrack(trk); err != nil {
+		t.Fatal(err)
+	}
+
+	// Favorite fragmented album and artist, then run ConsolidateArtists.
+	if added, err := s.ToggleFavoriteAlbum(alb2.ID); err != nil || !added {
+		t.Fatalf("ToggleFavoriteAlbum add failed: %v, %v", added, err)
+	}
+	if added, err := s.ToggleFavoriteArtist(artFeat.ID); err != nil || !added {
+		t.Fatalf("ToggleFavoriteArtist add failed: %v, %v", added, err)
+	}
+
+	if err := s.ConsolidateArtists(); err != nil {
+		t.Fatalf("ConsolidateArtists with favorite albums/artists failed: %v", err)
+	}
+
+	// Favorite references must have migrated to canonical IDs without FK errors.
+	if !s.IsFavoriteAlbum(alb1.ID) {
+		t.Fatalf("expected favorite album to migrate from %s to %s", alb2.ID, alb1.ID)
+	}
+	if !s.IsFavoriteArtist(artCanon.ID) {
+		t.Fatalf("expected favorite artist to migrate from %s to %s", artFeat.ID, artCanon.ID)
+	}
+
+	favAlbs, err := s.GetFavoriteAlbums()
+	if err != nil || len(favAlbs) != 1 || favAlbs[0].ID != alb1.ID {
+		t.Fatalf("GetFavoriteAlbums = %+v, err=%v", favAlbs, err)
+	}
+	favArts, err := s.GetFavoriteArtists()
+	if err != nil || len(favArts) != 1 || favArts[0].ID != artCanon.ID {
+		t.Fatalf("GetFavoriteArtists = %+v, err=%v", favArts, err)
+	}
+
+	// Offline preservation: tracks become unavailable, favorite albums & artists remain intact.
+	if err := s.SyncTrackAvailability([]string{}); err != nil {
+		t.Fatal(err)
+	}
+	favAlbIDs, err := s.GetFavoriteAlbumIDs()
+	if err != nil || !favAlbIDs[alb1.ID] {
+		t.Fatalf("favorite albums lost when tracks went offline: %v, %v", favAlbIDs, err)
+	}
+	favArtIDs, err := s.GetFavoriteArtistIDs()
+	if err != nil || !favArtIDs[artCanon.ID] {
+		t.Fatalf("favorite artists lost when tracks went offline: %v, %v", favArtIDs, err)
+	}
+
+	// Toggle off removes cleanly.
+	if added, err := s.ToggleFavoriteAlbum(alb1.ID); err != nil || added {
+		t.Fatalf("ToggleFavoriteAlbum remove failed: %v, %v", added, err)
+	}
+	if added, err := s.ToggleFavoriteArtist(artCanon.ID); err != nil || added {
+		t.Fatalf("ToggleFavoriteArtist remove failed: %v, %v", added, err)
+	}
+	if s.IsFavoriteAlbum(alb1.ID) || s.IsFavoriteArtist(artCanon.ID) {
+		t.Fatal("expected favorite album and artist to be removed after toggle off")
+	}
+
+	// Verify FK integrity.
+	rows, err := s.db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatal("foreign_key_check reported violations")
+	}
+}
+
+func TestUpdateAlbumAndArtistCountsSingleArtistAlignmentAndCompPreservation(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "counts_align.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 1. Compilation album (comp:...) with only 1 track must keep artist_id=NULL and 'Various Artists'.
+	guestArt, err := s.UpsertArtist("Guest Artist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compAlb, err := s.UpsertAlbum("Summer Hits", "", "Various Artists", 2024, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertTrack(&library.Track{
+		ID:          "trk-comp-1",
+		Path:        "/music/comp/01.flac",
+		Title:       "Single Comp Track",
+		ArtistID:    guestArt.ID,
+		ArtistName:  guestArt.Name,
+		AlbumID:     compAlb.ID,
+		AlbumTitle:  compAlb.Title,
+		AlbumArtist: "Various Artists",
+		TrackNumber: 1,
+		Duration:    180,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Non-compilation album whose artist_id is stale/out-of-sync with its single track's artist_id.
+	oldArt, err := s.UpsertArtist("Old Artist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newArt, err := s.UpsertArtist("New Artist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonCompAlb, err := s.UpsertAlbum("Reattributed Album", oldArt.ID, oldArt.Name, 2024, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertTrack(&library.Track{
+		ID:          "trk-reattrib",
+		Path:        "/music/new/01.flac",
+		Title:       "Reattributed Track",
+		ArtistID:    newArt.ID,
+		ArtistName:  newArt.Name,
+		AlbumID:     nonCompAlb.ID,
+		AlbumTitle:  nonCompAlb.Title,
+		TrackNumber: 1,
+		Duration:    200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.UpdateAlbumAndArtistCounts(); err != nil {
+		t.Fatal(err)
+	}
+
+	albums, err := s.GetAlbums()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]library.Album, len(albums))
+	for _, a := range albums {
+		byID[a.ID] = a
+	}
+
+	compGot, ok := byID[compAlb.ID]
+	if !ok {
+		t.Fatalf("missing compilation album %q", compAlb.ID)
+	}
+	if compGot.ArtistID != "" || compGot.ArtistName != "Various Artists" {
+		t.Fatalf("comp album with 1 track lost Various Artists invariant: %+v", compGot)
+	}
+
+	reattribGot, ok := byID[nonCompAlb.ID]
+	if !ok {
+		t.Fatalf("missing non-comp album %q", nonCompAlb.ID)
+	}
+	if reattribGot.ArtistID != newArt.ID || reattribGot.ArtistName != newArt.Name {
+		t.Fatalf("non-comp album artist_id/artist_name out of sync: got (%q, %q), want (%q, %q)",
+			reattribGot.ArtistID, reattribGot.ArtistName, newArt.ID, newArt.Name)
 	}
 }

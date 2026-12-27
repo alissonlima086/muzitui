@@ -209,14 +209,14 @@ func (m Model) renderContent(width, height int) string {
 		}
 		sections = append(sections, SubtitleStyle.Render(strings.Join(tracksHeaderLines, "\n")))
 
-		availableH := contentListHeight(height, lipgloss.Height(cardBox))
+		availableH := m.currentContentListHeight(height, lipgloss.Height(cardBox))
 
 		sections = append(sections, m.renderTrackList(m.tracks, width, availableH))
 	} else if len(m.searchResults) > 0 {
-		sections = append(sections, m.renderSearchResults(width, contentListHeight(height, 0)))
+		sections = append(sections, m.renderSearchResults(width, m.currentContentListHeight(height, 0)))
 	} else {
 		// Category views
-		availableH := contentListHeight(height, 0)
+		availableH := m.currentContentListHeight(height, 0)
 
 		switch m.activeCategory {
 		case CategoryArtists:
@@ -227,8 +227,23 @@ func (m Model) renderContent(width, height int) string {
 			}
 		case CategoryAlbums, CategorySingles:
 			sections = append(sections, m.renderAlbumList(m.albums, width, availableH))
-		case CategoryTracks, CategoryFavorites, CategoryMostPlayed, CategoryQueue:
+		case CategoryTracks, CategoryMostPlayed, CategoryQueue:
 			sections = append(sections, m.renderTrackList(m.tracks, width, availableH))
+		case CategoryFavorites:
+			if m.selectedArtist != nil {
+				sections = append(sections, m.renderAlbumList(m.albums, width, availableH))
+			} else {
+				switch m.favoritesSection {
+				case favoritesSectionTracks:
+					sections = append(sections, m.renderTrackList(m.tracks, width, availableH))
+				case favoritesSectionAlbums:
+					sections = append(sections, m.renderAlbumList(m.albums, width, availableH))
+				case favoritesSectionArtists:
+					sections = append(sections, m.renderArtistList(width, availableH))
+				default:
+					sections = append(sections, m.renderFavoritesMenu(width, availableH))
+				}
+			}
 		case CategoryPlaylists:
 			if m.selectedPlaylist != nil {
 				sections = append(sections, m.renderTrackList(m.tracks, width, availableH))
@@ -260,6 +275,33 @@ func (m Model) renderContent(width, height int) string {
 		Render(content)
 }
 
+func (m Model) renderFavoritesMenu(width, height int) string {
+	if m.i18n == nil {
+		m.i18n = i18n.T()
+	}
+	items := []string{
+		fmt.Sprintf("%s (%d)", m.i18n.FavSectionTracks, len(m.tracks)),
+		fmt.Sprintf("%s (%d)", m.i18n.FavSectionAlbums, len(m.albums)),
+		fmt.Sprintf("%s (%d)", m.i18n.FavSectionArtists, len(m.artists)),
+	}
+	maxTextWidth := max(10, width-8)
+	var lines []string
+	start, end := m.contentWindow(len(items), height)
+	for i := start; i < end; i++ {
+		prefix := "  "
+		lineText := truncateToWidth(displayText(items[i]), maxTextWidth)
+		if i == m.contentIndex && m.activePanel == PanelContent {
+			prefix = "▶ "
+			lines = append(lines, SelectedItemStyle.Render(prefix+lineText))
+		} else if m.contentItemHovered(i) {
+			lines = append(lines, HoveredItemStyle.Render(prefix+lineText))
+		} else {
+			lines = append(lines, NormalItemStyle.Render(prefix+lineText))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m Model) buildBreadcrumb() string {
 	if len(m.searchResults) > 0 {
 		return fmt.Sprintf(m.i18n.SearchResults, len(m.searchResults))
@@ -270,11 +312,29 @@ func (m Model) buildBreadcrumb() string {
 	if int(m.activeCategory) >= 0 && int(m.activeCategory) < len(names) {
 		cat = names[m.activeCategory]
 	}
-	if m.selectedArtist != nil {
-		if m.selectedAlbum != nil {
-			return fmt.Sprintf("%s > %s > %s", cat, m.selectedArtist.Name, m.selectedAlbum.Title)
+	if m.activeCategory == CategoryFavorites {
+		var sec string
+		switch m.favoritesSection {
+		case favoritesSectionTracks:
+			sec = m.i18n.FavSectionTracks
+		case favoritesSectionAlbums:
+			sec = m.i18n.FavSectionAlbums
+		case favoritesSectionArtists:
+			sec = m.i18n.FavSectionArtists
 		}
-		return fmt.Sprintf("%s > %s", cat, m.selectedArtist.Name)
+		if sec != "" {
+			cat = fmt.Sprintf("%s > %s", cat, sec)
+		}
+	}
+	if m.selectedArtist != nil {
+		artName := m.selectedArtist.Name
+		if m.isFavoriteArtist(m.selectedArtist.ID) {
+			artName += " ♥"
+		}
+		if m.selectedAlbum != nil {
+			return fmt.Sprintf("%s > %s > %s", cat, artName, m.selectedAlbum.Title)
+		}
+		return fmt.Sprintf("%s > %s", cat, artName)
 	}
 	if m.selectedAlbum != nil {
 		return fmt.Sprintf("%s > %s", cat, m.selectedAlbum.Title)
@@ -287,6 +347,9 @@ func (m Model) buildBreadcrumb() string {
 
 func (m Model) renderArtistList(width, height int) string {
 	if len(m.artists) == 0 {
+		if m.activeCategory == CategoryFavorites {
+			return NormalItemStyle.Render(m.i18n.EmptyFavArtists)
+		}
 		return NormalItemStyle.Render(m.i18n.EmptyArtists)
 	}
 
@@ -300,12 +363,16 @@ func (m Model) renderArtistList(width, height int) string {
 	for i := start; i < end; i++ {
 		a := m.artists[i]
 		prefix := "  "
+		favStr := " "
+		if m.isFavoriteArtist(a.ID) {
+			favStr = lipgloss.NewStyle().Foreground(ColorDanger).Bold(true).Render("♥")
+		}
 		meta := m.i18n.FormatArtistMeta(a.AlbumCount, a.TrackCount)
-		nameWidth := width - 35
+		nameWidth := width - 37
 		if nameWidth < 15 {
 			nameWidth = 15
 		}
-		lineText := fmt.Sprintf("%s %s", padToWidth(truncateToWidth(displayText(a.Name), nameWidth), nameWidth), meta)
+		lineText := fmt.Sprintf("%s %s %s", favStr, padToWidth(truncateToWidth(displayText(a.Name), nameWidth), nameWidth), meta)
 		lineText = truncateToWidth(lineText, maxTextWidth)
 
 		if i == m.contentIndex && m.activePanel == PanelContent {
@@ -322,6 +389,9 @@ func (m Model) renderArtistList(width, height int) string {
 
 func (m Model) renderAlbumList(albums []library.Album, width, height int) string {
 	if len(albums) == 0 {
+		if m.activeCategory == CategoryFavorites && m.selectedArtist == nil {
+			return NormalItemStyle.Render(m.i18n.EmptyFavAlbums)
+		}
 		return NormalItemStyle.Render(m.i18n.EmptyAlbums)
 	}
 
@@ -335,18 +405,22 @@ func (m Model) renderAlbumList(albums []library.Album, width, height int) string
 	for i := start; i < end; i++ {
 		alb := albums[i]
 		prefix := "  "
+		favStr := " "
+		if m.isFavoriteAlbum(alb.ID) {
+			favStr = lipgloss.NewStyle().Foreground(ColorDanger).Bold(true).Render("♥")
+		}
 		yearStr := ""
 		if alb.Year > 0 {
 			yearStr = fmt.Sprintf(" [%d]", alb.Year)
 		}
-		titleWidth := width - 45
+		titleWidth := width - 47
 		if titleWidth < 15 {
 			titleWidth = 15
 		}
 		titleStr := padToWidth(truncateToWidth(displayText(alb.Title)+yearStr, titleWidth), titleWidth)
-		artistStr := padToWidth(truncateToWidth(displayText(alb.ArtistName), 20), 20)
+		artistStr := padToWidth(truncateToWidth(displayText(m.albumArtistDisplay(alb)), 20), 20)
 		meta := m.i18n.FormatAlbumMeta(artistStr, alb.TrackCount)
-		lineText := fmt.Sprintf("%s  %s", titleStr, meta)
+		lineText := fmt.Sprintf("%s %s  %s", favStr, titleStr, meta)
 		lineText = truncateToWidth(lineText, maxTextWidth)
 
 		if i == m.contentIndex && m.activePanel == PanelContent {
@@ -365,6 +439,9 @@ func (m Model) renderTrackList(tracks []library.Track, width, height int) string
 	if len(tracks) == 0 {
 		if m.activeCategory == CategoryMostPlayed {
 			return NormalItemStyle.Render(m.i18n.EmptyMostPlayed)
+		}
+		if m.activeCategory == CategoryFavorites && m.selectedAlbum == nil {
+			return NormalItemStyle.Render(m.i18n.EmptyFavTracks)
 		}
 		return NormalItemStyle.Render(m.i18n.EmptyTracks)
 	}
@@ -505,15 +582,19 @@ func (m Model) renderSearchResults(width, height int) string {
 		titleStr := padToWidth(truncateToWidth(displayText(r.Title), 30), 30)
 
 		subtitle := r.Subtitle
+		isFav := false
 		if r.Artist != nil {
+			isFav = m.isFavoriteArtist(r.Artist.ID)
 			subtitle = fmt.Sprintf("%s • %s", m.i18n.LabelArtist, m.i18n.FormatArtistMeta(r.Artist.AlbumCount, r.Artist.TrackCount))
 		} else if r.Album != nil {
+			isFav = m.isFavoriteAlbum(r.Album.ID)
 			yearStr := ""
 			if r.Album.Year > 0 {
 				yearStr = fmt.Sprintf(" (%d)", r.Album.Year)
 			}
-			subtitle = fmt.Sprintf("%s • %s%s", m.i18n.LabelAlbum, r.Album.ArtistName, yearStr)
+			subtitle = fmt.Sprintf("%s • %s%s", m.i18n.LabelAlbum, m.albumArtistDisplay(*r.Album), yearStr)
 		} else if r.Track != nil {
+			isFav = m.isFavorite(r.Track.ID)
 			durStr := library.FormatDuration(r.Track.Duration)
 			if !r.Track.IsAvailable {
 				durStr = m.i18n.TagUnavailable
@@ -523,7 +604,11 @@ func (m Model) renderSearchResults(width, height int) string {
 			subtitle = fmt.Sprintf("%s • %s", m.i18n.LabelPlaylist, m.i18n.FormatPlaylistMeta(r.Playlist.TrackCount))
 		}
 
-		lineText := fmt.Sprintf("%s %s %s", tag, titleStr, displayText(subtitle))
+		favStr := " "
+		if isFav {
+			favStr = lipgloss.NewStyle().Foreground(ColorDanger).Bold(true).Render("♥")
+		}
+		lineText := fmt.Sprintf("%s %s %s %s", favStr, tag, titleStr, displayText(subtitle))
 
 		if r.Track != nil && !r.Track.IsAvailable {
 			if i == m.contentIndex && m.activePanel == PanelContent {

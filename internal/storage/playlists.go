@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,27 +10,44 @@ import (
 	"music/internal/library"
 )
 
-// Favorites management
-func (s *Storage) ToggleFavorite(trackID string) (bool, error) {
-	var exists bool
-	err := s.db.QueryRow(`SELECT 1 FROM favorites WHERE track_id = ?`, trackID).Scan(&exists)
+type favoriteTableSpec struct {
+	table  string
+	column string
+}
+
+var (
+	favTracksSpec  = favoriteTableSpec{table: "favorites", column: "track_id"}
+	favAlbumsSpec  = favoriteTableSpec{table: "favorite_albums", column: "album_id"}
+	favArtistsSpec = favoriteTableSpec{table: "favorite_artists", column: "artist_id"}
+)
+
+func (s *Storage) toggleFavoriteEntity(spec favoriteTableSpec, entityID string) (bool, error) {
+	var exists int
+	query := fmt.Sprintf(`SELECT 1 FROM %s WHERE %s = ?`, spec.table, spec.column)
+	err := s.db.QueryRow(query, entityID).Scan(&exists)
 	if err == nil {
-		_, err := s.db.Exec(`DELETE FROM favorites WHERE track_id = ?`, trackID)
+		delQuery := fmt.Sprintf(`DELETE FROM %s WHERE %s = ?`, spec.table, spec.column)
+		_, err := s.db.Exec(delQuery, entityID)
 		return false, err
 	}
-	_, err = s.db.Exec(`INSERT INTO favorites (track_id, added_at) VALUES (?, CURRENT_TIMESTAMP)`, trackID)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	insQuery := fmt.Sprintf(`INSERT INTO %s (%s, added_at) VALUES (?, CURRENT_TIMESTAMP)`, spec.table, spec.column)
+	_, err = s.db.Exec(insQuery, entityID)
 	return true, err
 }
 
-func (s *Storage) IsFavorite(trackID string) bool {
+func (s *Storage) isFavoriteEntity(spec favoriteTableSpec, entityID string) bool {
 	var dummy int
-	err := s.db.QueryRow(`SELECT 1 FROM favorites WHERE track_id = ?`, trackID).Scan(&dummy)
+	query := fmt.Sprintf(`SELECT 1 FROM %s WHERE %s = ?`, spec.table, spec.column)
+	err := s.db.QueryRow(query, entityID).Scan(&dummy)
 	return err == nil
 }
 
-// GetFavoriteIDs returns a map set of all track IDs currently marked as favorites.
-func (s *Storage) GetFavoriteIDs() (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT track_id FROM favorites`)
+func (s *Storage) getFavoriteEntityIDs(spec favoriteTableSpec) (map[string]bool, error) {
+	query := fmt.Sprintf(`SELECT %s FROM %s`, spec.column, spec.table)
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -38,11 +56,26 @@ func (s *Storage) GetFavoriteIDs() (map[string]bool, error) {
 	favs := make(map[string]bool)
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err == nil {
-			favs[id] = true
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		favs[id] = true
 	}
-	return favs, nil
+	return favs, rows.Err()
+}
+
+// Favorites management (tracks)
+func (s *Storage) ToggleFavorite(trackID string) (bool, error) {
+	return s.toggleFavoriteEntity(favTracksSpec, trackID)
+}
+
+func (s *Storage) IsFavorite(trackID string) bool {
+	return s.isFavoriteEntity(favTracksSpec, trackID)
+}
+
+// GetFavoriteIDs returns a map set of all track IDs currently marked as favorites.
+func (s *Storage) GetFavoriteIDs() (map[string]bool, error) {
+	return s.getFavoriteEntityIDs(favTracksSpec)
 }
 
 func (s *Storage) GetFavorites() ([]library.Track, error) {
@@ -57,6 +90,70 @@ func (s *Storage) GetFavorites() ([]library.Track, error) {
 	defer rows.Close()
 
 	return scanTracks(rows)
+}
+
+// Favorites management (albums)
+func (s *Storage) ToggleFavoriteAlbum(albumID string) (bool, error) {
+	return s.toggleFavoriteEntity(favAlbumsSpec, albumID)
+}
+
+func (s *Storage) IsFavoriteAlbum(albumID string) bool {
+	return s.isFavoriteEntity(favAlbumsSpec, albumID)
+}
+
+// GetFavoriteAlbumIDs returns a map set of all album IDs currently marked as favorites.
+func (s *Storage) GetFavoriteAlbumIDs() (map[string]bool, error) {
+	return s.getFavoriteEntityIDs(favAlbumsSpec)
+}
+
+func (s *Storage) GetFavoriteAlbums() ([]library.Album, error) {
+	rows, err := s.db.Query(`
+		SELECT ` + albumSelectColumnsAliased + `
+		FROM favorite_albums fa JOIN albums a ON fa.album_id = a.id
+		ORDER BY fa.added_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	return scanAlbums(rows)
+}
+
+// Favorites management (artists)
+func (s *Storage) ToggleFavoriteArtist(artistID string) (bool, error) {
+	return s.toggleFavoriteEntity(favArtistsSpec, artistID)
+}
+
+func (s *Storage) IsFavoriteArtist(artistID string) bool {
+	return s.isFavoriteEntity(favArtistsSpec, artistID)
+}
+
+// GetFavoriteArtistIDs returns a map set of all artist IDs currently marked as favorites.
+func (s *Storage) GetFavoriteArtistIDs() (map[string]bool, error) {
+	return s.getFavoriteEntityIDs(favArtistsSpec)
+}
+
+func (s *Storage) GetFavoriteArtists() ([]library.Artist, error) {
+	rows, err := s.db.Query(`
+		SELECT ar.id, ar.name, ar.album_count, ar.track_count
+		FROM favorite_artists fa JOIN artists ar ON fa.artist_id = ar.id
+		ORDER BY fa.added_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var res []library.Artist
+	for rows.Next() {
+		var a library.Artist
+		if err := rows.Scan(&a.ID, &a.Name, &a.AlbumCount, &a.TrackCount); err != nil {
+			return nil, err
+		}
+		res = append(res, a)
+	}
+	return res, rows.Err()
 }
 
 // Playlists

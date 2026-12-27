@@ -31,6 +31,8 @@ var (
 	trackPrefixRegex = regexp.MustCompile(`^(\d+)[\s._-]+(.+)$`)
 
 	featRegex = regexp.MustCompile(`(?i)\s+[\(\[]?(?:feat\.?|ft\.?|featuring)\b.*$`)
+
+	discFolderRegex = regexp.MustCompile(`(?i)^(?:cd|disc|disk|disco)\s*0*\d+$`)
 )
 
 const (
@@ -39,12 +41,90 @@ const (
 	maxMetadataReadCalls  = 32_768
 )
 
+// IsVariousArtists reports whether name is a generic compilation album-artist placeholder.
+func IsVariousArtists(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return strings.EqualFold(trimmed, "Various Artists") ||
+		strings.EqualFold(trimmed, "Vários Artistas") ||
+		strings.EqualFold(trimmed, "Varios Artistas")
+}
+
+// NormalizeAlbumTitle normalizes an album title for canonical album grouping.
+func NormalizeAlbumTitle(title string) string {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return "sem álbum"
+	}
+	return strings.ToLower(strings.Join(strings.Fields(trimmed), " "))
+}
+
+func isUntaggedAlbumTitle(normTitle string) bool {
+	return normTitle == "sem álbum" || normTitle == "sem album"
+}
+
+// AlbumDirectory returns the canonical album directory for a track path,
+// collapsing trailing disc subdirectories (e.g., "CD1", "Disc 2") into their parent.
+func AlbumDirectory(trackPath string) string {
+	trackPath = strings.TrimSpace(trackPath)
+	if trackPath == "" {
+		return ""
+	}
+	dir := filepath.Clean(filepath.Dir(trackPath))
+	if dir == "." || dir == string(filepath.Separator) {
+		return dir
+	}
+	base := filepath.Base(dir)
+	if discFolderRegex.MatchString(base) {
+		parent := filepath.Dir(dir)
+		if parent != "" && parent != "." {
+			dir = parent
+		}
+	}
+	return dir
+}
+
+// IsCompilationTrack reports whether the track carries a compilation flag or Various Artists album artist.
+func IsCompilationTrack(t *Track) bool {
+	if t == nil {
+		return false
+	}
+	return t.IsCompilation || IsVariousArtists(t.AlbumArtist)
+}
+
+// AlbumCanonicalKey computes the stable canonical grouping key for a track's album.
+// Priority: MusicBrainzAlbumID -> (album directory, normalized title) -> compilation/artist fallback.
+// Untagged ("Sem Álbum") tracks in the same folder without compilation metadata remain separated by primary artist.
+func AlbumCanonicalKey(t *Track) string {
+	if t == nil {
+		return ""
+	}
+	if mbID := strings.TrimSpace(t.MusicBrainzAlbumID); mbID != "" {
+		return "mb:" + strings.ToLower(mbID)
+	}
+
+	normTitle := NormalizeAlbumTitle(t.AlbumTitle)
+	isComp := IsCompilationTrack(t)
+	if dir := AlbumDirectory(t.Path); dir != "" {
+		if isUntaggedAlbumTitle(normTitle) && !isComp {
+			primary := DeterminePrimaryArtist(t.AlbumArtist, t.ArtistName)
+			return "dir:" + dir + "\x00" + normTitle + "\x00" + strings.ToLower(primary)
+		}
+		return "dir:" + dir + "\x00" + normTitle
+	}
+
+	if isComp && !isUntaggedAlbumTitle(normTitle) {
+		return "comp:" + normTitle
+	}
+	primary := DeterminePrimaryArtist(t.AlbumArtist, t.ArtistName)
+	return "artist:" + strings.ToLower(primary) + "\x00" + normTitle
+}
+
 // DeterminePrimaryArtist resolves the main artist for grouping and album association.
 // 1. Prioritizes AlbumArtist if present (and not a generic "Various Artists" placeholder).
 // 2. Extracts primary artist by stripping featured performers (feat., ft., featuring).
 func DeterminePrimaryArtist(albumArtist, trackArtist string) string {
 	candidate := strings.TrimSpace(albumArtist)
-	if candidate == "" || strings.EqualFold(candidate, "Various Artists") || strings.EqualFold(candidate, "Vários Artistas") {
+	if candidate == "" || IsVariousArtists(candidate) {
 		candidate = strings.TrimSpace(trackArtist)
 	}
 	if candidate == "" {
@@ -381,11 +461,12 @@ func (s *Scanner) parseTrackFile(path string, info os.FileInfo) (*Track, error) 
 		track.MusicBrainzAlbumID = getRawString(raw, "musicbrainz_albumid")
 		track.MusicBrainzReleaseGroupID = getRawString(raw, "musicbrainz_releasegroupid")
 
-		// Check for single flag in tags
+		// Check for single / compilation flags in tags
 		relType := strings.ToLower(getRawString(raw, "releasetype"))
 		if relType == "single" {
 			track.IsSingle = true
 		}
+		track.IsCompilation = isCompilationRaw(raw) || IsVariousArtists(track.AlbumArtist)
 
 		// Extract embedded picture if present
 		if pic := m.Picture(); pic != nil && len(pic.Data) > 0 {
@@ -563,6 +644,16 @@ func findFolderCover(dir string) string {
 		}
 	}
 	return ""
+}
+
+func isCompilationRaw(raw map[string]interface{}) bool {
+	for _, key := range []string{"compilation", "tcmp", "cpil", "itunescompilation"} {
+		val := strings.TrimSpace(getRawString(raw, key))
+		if val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "yes") {
+			return true
+		}
+	}
+	return false
 }
 
 func getRawString(raw map[string]interface{}, key string) string {

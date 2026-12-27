@@ -2,11 +2,13 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"music/internal/i18n"
 	"music/internal/library"
 )
 
@@ -22,6 +24,7 @@ const (
 	HitboxAlbumTrackItem
 	HitboxAlbumPlayBtn
 	HitboxAlbumQueueBtn
+	HitboxAlbumFavoriteBtn
 	HitboxAlbumBackBtn
 	HitboxPlayerPlayPause
 	HitboxPlayerVolume
@@ -57,6 +60,66 @@ func absInt(n int) int {
 		return -n
 	}
 	return n
+}
+
+type albumCardHintLayout struct {
+	hitboxType HitboxType
+	startX     int
+	width      int
+}
+
+func (m Model) albumCardHintLayouts() (infoBoxX int, hintsY int, layouts []albumCardHintLayout) {
+	if m.selectedAlbum == nil || !IsKittySupported() || m.selectedAlbum.CoverArtPath == "" || m.width < 70 || m.height < 20 {
+		return 0, 0, nil
+	}
+
+	contentStartX := 0
+	if m.sidebarVisible {
+		contentStartX = sidebarWidthFor(m.width)
+	}
+	_, _, cellCols, _ := m.getCoverLayout()
+	infoBoxX = contentStartX + cellCols + 6
+	hintsY = 3 + 5
+
+	availInfoW := contentWidthFor(m.width, m.sidebarVisible) - cellCols - 6
+	if availInfoW < 20 {
+		availInfoW = 20
+	}
+	visibleW := max(0, availInfoW-2)
+
+	msg := m.i18n
+	if msg == nil {
+		msg = i18n.T()
+	}
+	rawHints := msg.CardHintsFull
+	if availInfoW < 50 {
+		rawHints = msg.CardHintsShort
+	}
+
+	buttonTypes := []HitboxType{
+		HitboxAlbumPlayBtn,
+		HitboxAlbumQueueBtn,
+		HitboxAlbumFavoriteBtn,
+		HitboxAlbumBackBtn,
+	}
+	parts := strings.Split(rawHints, "  ")
+	curX := 0
+	for i, part := range parts {
+		if i >= len(buttonTypes) || curX >= visibleW {
+			break
+		}
+		partW := lipgloss.Width(part)
+		w := min(partW, visibleW-curX)
+		if w > 0 {
+			layouts = append(layouts, albumCardHintLayout{
+				hitboxType: buttonTypes[i],
+				startX:     curX,
+				width:      w,
+			})
+		}
+		curX += partW + 2
+	}
+	return infoBoxX, hintsY, layouts
 }
 
 // resolveHitbox determines which interactive element (if any) is located at coordinate (x, y).
@@ -172,25 +235,11 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 
 		// Inside album card
 		if y >= 3 && y < 3+cardH {
-			// Action buttons row (typically row 8 or 9)
-			hintsY := 3 + 6
-			if cardH <= 7 {
-				hintsY = 3 + cardH - 1
-			}
-			if y == hintsY || y == hintsY-1 {
-				_, _, cellCols, _ := m.getCoverLayout()
-				infoBoxX := contentStartX + cellCols + 6
-				if !IsKittySupported() || m.selectedAlbum.CoverArtPath == "" || m.width < 70 || m.height < 20 {
-					infoBoxX = contentStartX + 4
-				}
-				if x >= infoBoxX {
-					relX := x - infoBoxX
-					if relX < 18 {
-						return Hitbox{Type: HitboxAlbumPlayBtn, X: infoBoxX, Y: y, W: 18, H: 1}
-					} else if relX < 38 {
-						return Hitbox{Type: HitboxAlbumQueueBtn, X: infoBoxX + 18, Y: y, W: 20, H: 1}
-					} else {
-						return Hitbox{Type: HitboxAlbumBackBtn, X: infoBoxX + 38, Y: y, W: 16, H: 1}
+			if infoBoxX, hintsY, layouts := m.albumCardHintLayouts(); len(layouts) > 0 && y == hintsY && x >= infoBoxX {
+				relX := x - infoBoxX
+				for _, btn := range layouts {
+					if relX >= btn.startX && relX < btn.startX+btn.width {
+						return Hitbox{Type: btn.hitboxType, X: infoBoxX + btn.startX, Y: y, W: btn.width, H: 1}
 					}
 				}
 			}
@@ -199,7 +248,7 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 
 		// Inside Album Tracklist
 		if y >= trackListStartY {
-			rows := contentListHeight(m.mainHeightWithoutInput(), cardH)
+			rows := m.currentContentListHeight(m.mainHeightWithoutInput(), cardH)
 			start, end := m.contentWindow(len(m.tracks), rows)
 			offset := y - trackListStartY
 			clickedIdx := start + offset
@@ -218,12 +267,13 @@ func (m Model) resolveHitbox(x, y int) Hitbox {
 		return Hitbox{Type: HitboxNone}
 	}
 
-	// Normal list (Artists, Albums, Tracks, Playlists, Search results, etc.)
+	// Normal list (Artists, Albums, Tracks, Playlists, Favorites Menu, Search results, etc.)
+	listStartY := 3
 	totalItems := m.getContentItemCount()
-	if totalItems > 0 && y >= 3 {
-		rows := contentListHeight(m.mainHeightWithoutInput(), 0)
+	if totalItems > 0 && y >= listStartY {
+		rows := m.currentContentListHeight(m.mainHeightWithoutInput(), 0)
 		start, end := m.contentWindow(totalItems, rows)
-		offset := y - 3
+		offset := y - listStartY
 		clickedIdx := start + offset
 		if clickedIdx >= start && clickedIdx < end && clickedIdx < totalItems {
 			return Hitbox{
@@ -306,22 +356,16 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	switch hit.Type {
 	case HitboxSidebarCategory:
-		m.sidebarIndex = hit.Index
-		m.activeCategory = LibraryCategory(hit.Index)
-		m.selectedArtist = nil
-		m.selectedAlbum = nil
-		m.selectedPlaylist = nil
-		m.savedArtistPosition = contentPosition{}
-		m.savedAlbumPosition = contentPosition{}
-		m.savedPlaylistPosition = contentPosition{}
-		m.contentPosition = contentPosition{}
-		m.activePanel = PanelContent
-		return m, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+		return m, m.switchCategory(LibraryCategory(hit.Index))
 
 	case HitboxContentItem:
 		m.activePanel = PanelContent
 		m.contentIndex = hit.Index
 		m.contentOffset = hit.listOffset
+		if m.currentContentListKind() == contentListFavoritesMenu {
+			m.mouseState.LastClickTime = time.Time{}
+			return m.handleEnterOrForward()
+		}
 		if isDoubleClick {
 			return m.handleEnterOrForward()
 		}
@@ -364,6 +408,10 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	case HitboxAlbumQueueBtn:
 		m.activePanel = PanelContent
 		return m.handleAddToQueue()
+
+	case HitboxAlbumFavoriteBtn:
+		m.activePanel = PanelContent
+		return m.handleToggleDetailFavorite()
 
 	case HitboxAlbumBackBtn:
 		return m.handleBack()

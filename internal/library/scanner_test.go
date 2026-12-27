@@ -524,3 +524,114 @@ func TestScannerBatchCommitMoveDetectionAndFinalize(t *testing.T) {
 		t.Fatalf("expected finalizeCalls=3, got %d", st.finalizeCalls)
 	}
 }
+
+func TestCompilationDetectionAndAlbumCanonicalKey(t *testing.T) {
+	t.Run("empty AlbumArtist in same folder shares canonical key", func(t *testing.T) {
+		t1 := &Track{
+			Path:       "/music/OST/Atomic Heart, Vol. 1/01.flac",
+			AlbumTitle: "Atomic Heart, Vol. 1",
+			ArtistName: "Basta",
+		}
+		t2 := &Track{
+			Path:       "/music/OST/Atomic Heart, Vol. 1/02.flac",
+			AlbumTitle: "  atomic heart, vol. 1 ",
+			ArtistName: "Geoffplaysguitar",
+		}
+		k1 := AlbumCanonicalKey(t1)
+		k2 := AlbumCanonicalKey(t2)
+		if k1 == "" || k1 != k2 {
+			t.Fatalf("expected matching canonical keys for same folder OST, got %q vs %q", k1, k2)
+		}
+	})
+
+	t.Run("Various Artists and Varios Artistas detected and keep per-track primary artist", func(t *testing.T) {
+		for _, placeholder := range []string{"Various Artists", "Vários Artistas", "various artists", "Varios Artistas"} {
+			if !IsVariousArtists(placeholder) {
+				t.Errorf("expected IsVariousArtists(%q) = true", placeholder)
+			}
+			primary := DeterminePrimaryArtist(placeholder, "Artist X feat. Guest")
+			if primary != "Artist X" {
+				t.Errorf("DeterminePrimaryArtist(%q, ...) = %q, want Artist X", placeholder, primary)
+			}
+			tr := &Track{
+				Path:        "/music/Comp/CD 1/01.mp3",
+				AlbumTitle:  "Summer Mix",
+				AlbumArtist: placeholder,
+				ArtistName:  "Artist X",
+			}
+			if !IsCompilationTrack(tr) {
+				t.Errorf("expected IsCompilationTrack true for AlbumArtist=%q", placeholder)
+			}
+			trDisc2 := &Track{
+				Path:        "/music/Comp/CD 2/02.mp3",
+				AlbumTitle:  "Summer Mix",
+				AlbumArtist: placeholder,
+				ArtistName:  "Artist Y",
+			}
+			if AlbumCanonicalKey(tr) != AlbumCanonicalKey(trDisc2) {
+				t.Errorf("expected CD 1 and CD 2 of compilation to share canonical key: %q vs %q", AlbumCanonicalKey(tr), AlbumCanonicalKey(trDisc2))
+			}
+		}
+	})
+
+	t.Run("raw compilation tags TCMP cpil compilation", func(t *testing.T) {
+		for _, raw := range []map[string]interface{}{
+			{"compilation": "1"},
+			{"TCMP": "1"},
+			{"cpil": true},
+			{"iTunesCompilation": "true"},
+		} {
+			if !isCompilationRaw(raw) {
+				t.Errorf("expected isCompilationRaw(%v) = true", raw)
+			}
+		}
+		if isCompilationRaw(map[string]interface{}{"compilation": "0", "TCMP": "0"}) {
+			t.Errorf("expected isCompilationRaw = false for zero flags")
+		}
+	})
+
+	t.Run("mb_album_id takes priority over folder and title", func(t *testing.T) {
+		t1 := &Track{
+			Path:               "/music/PartA/01.flac",
+			AlbumTitle:         "Atomic Heart, Vol. 1",
+			ArtistName:         "Artist 1",
+			MusicBrainzAlbumID: "AAA-111",
+		}
+		t2 := &Track{
+			Path:               "/music/PartB/02.flac",
+			AlbumTitle:         "Atomic Heart Vol. 1 (OST)",
+			ArtistName:         "Artist 2",
+			MusicBrainzAlbumID: "aaa-111",
+		}
+		if AlbumCanonicalKey(t1) != AlbumCanonicalKey(t2) {
+			t.Fatalf("expected matching keys via mb_album_id: %q vs %q", AlbumCanonicalKey(t1), AlbumCanonicalKey(t2))
+		}
+		if AlbumCanonicalKey(t1) != "mb:aaa-111" {
+			t.Fatalf("expected mb:aaa-111, got %q", AlbumCanonicalKey(t1))
+		}
+	})
+
+	t.Run("homonyms in distinct folders are not merged", func(t *testing.T) {
+		for _, title := range []string{"Greatest Hits", "Unplugged", "Sem Álbum", ""} {
+			a := &Track{
+				Path:       "/music/Queen/" + title + "/01.flac",
+				AlbumTitle: title,
+				ArtistName: "Queen",
+			}
+			b := &Track{
+				Path:       "/music/Foo Fighters/" + title + "/01.flac",
+				AlbumTitle: title,
+				ArtistName: "Foo Fighters",
+			}
+			if AlbumCanonicalKey(a) == AlbumCanonicalKey(b) {
+				t.Fatalf("homonym %q in distinct folders must not share key: %q", title, AlbumCanonicalKey(a))
+			}
+		}
+		// Untagged "Sem Álbum" in the same folder without compilation metadata stays per-artist.
+		u1 := &Track{Path: "/music/Unsorted/01.mp3", AlbumTitle: "Sem Álbum", ArtistName: "Artist A"}
+		u2 := &Track{Path: "/music/Unsorted/02.mp3", AlbumTitle: "Sem Álbum", ArtistName: "Artist B"}
+		if AlbumCanonicalKey(u1) == AlbumCanonicalKey(u2) {
+			t.Fatalf("untagged Sem Álbum tracks by different artists in same folder must not merge: %q", AlbumCanonicalKey(u1))
+		}
+	})
+}

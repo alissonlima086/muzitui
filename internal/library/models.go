@@ -47,6 +47,7 @@ type Track struct {
 	MusicBrainzArtistID       string  `json:"musicBrainzArtistId"`
 	MusicBrainzAlbumID        string  `json:"musicBrainzAlbumId"`
 	MusicBrainzReleaseGroupID string  `json:"musicBrainzReleaseGroupId"`
+	IsCompilation             bool    `json:"isCompilation,omitempty"`
 	IsSingle                  bool    `json:"isSingle"`
 	IsAvailable               bool    `json:"isAvailable"`
 	PlayCount                 int     `json:"playCount,omitempty"`

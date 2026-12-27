@@ -70,26 +70,22 @@ func (s *Storage) Search(query string, limit int) ([]library.SearchResult, error
 	}
 
 	// 2. Search Albums
-	albRows, err := s.db.Query(`SELECT id, title, artist_id, COALESCE(artist_name, ''), year, COALESCE(cover_art_path, ''), track_count, duration, disc_count, is_single FROM albums WHERE title LIKE ? OR artist_name LIKE ? ORDER BY title ASC LIMIT ?`, pattern, pattern, limit-len(results))
+	albRows, err := s.db.Query(`SELECT `+albumSelectColumns+` FROM albums WHERE title LIKE ? OR artist_name LIKE ? ORDER BY title ASC LIMIT ?`, pattern, pattern, limit-len(results))
 	if err != nil {
 		return nil, fmt.Errorf("search albums: %w", err)
 	}
-	for albRows.Next() {
-		var alb library.Album
-		if err := albRows.Scan(&alb.ID, &alb.Title, &alb.ArtistID, &alb.ArtistName, &alb.Year, &alb.CoverArtPath, &alb.TrackCount, &alb.Duration, &alb.DiscCount, &alb.IsSingle); err != nil {
-			albRows.Close()
-			return nil, fmt.Errorf("scan album search result: %w", err)
-		}
+	albums, albErr := scanAlbums(albRows)
+	albRows.Close()
+	if albErr != nil {
+		return nil, fmt.Errorf("scan album search results: %w", albErr)
+	}
+	for _, alb := range albums {
+		albCopy := alb
 		results = append(results, library.SearchResult{
 			EntityType: "album", EntityID: alb.ID, Title: alb.Title,
-			Album: &alb,
+			Album: &albCopy,
 		})
 	}
-	if err := albRows.Err(); err != nil {
-		albRows.Close()
-		return nil, fmt.Errorf("iterate album search results: %w", err)
-	}
-	albRows.Close()
 	if len(results) >= limit {
 		return results, nil
 	}

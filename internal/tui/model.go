@@ -28,6 +28,27 @@ const (
 	CategoryQueue
 )
 
+type favoritesSection int
+
+const (
+	favoritesSectionMenu favoritesSection = iota
+	favoritesSectionTracks
+	favoritesSectionAlbums
+	favoritesSectionArtists
+)
+
+type contentListKind int
+
+const (
+	contentListNone contentListKind = iota
+	contentListSearch
+	contentListArtists
+	contentListAlbums
+	contentListTracks
+	contentListPlaylists
+	contentListFavoritesMenu
+)
+
 // CategoryNames returns localized category display names for the current locale.
 func CategoryNames() []string {
 	return i18n.CategoryNames()
@@ -80,8 +101,9 @@ type Model struct {
 	sidebarVisible bool
 
 	// Sidebar
-	sidebarIndex   int
-	activeCategory LibraryCategory
+	sidebarIndex     int
+	activeCategory   LibraryCategory
+	favoritesSection favoritesSection
 
 	// Content lists
 	artists       []library.Artist
@@ -95,9 +117,10 @@ type Model struct {
 	selectedAlbum    *library.Album
 	selectedPlaylist *library.Playlist
 	contentPosition
-	savedArtistPosition   contentPosition
-	savedAlbumPosition    contentPosition
-	savedPlaylistPosition contentPosition
+	savedFavoritesMenuPosition contentPosition
+	savedArtistPosition        contentPosition
+	savedAlbumPosition         contentPosition
+	savedPlaylistPosition      contentPosition
 
 	// Player status
 	playerStatus           player.Status
@@ -136,7 +159,9 @@ type Model struct {
 	mouseState MouseState
 
 	// Favorites
-	favoriteMap map[string]bool
+	favoriteMap       map[string]bool
+	favoriteAlbumMap  map[string]bool
+	favoriteArtistMap map[string]bool
 }
 
 // New creates a new Model.
@@ -144,6 +169,14 @@ func New(application *app.App) Model {
 	favs, _ := application.Storage.GetFavoriteIDs()
 	if favs == nil {
 		favs = make(map[string]bool)
+	}
+	favAlbums, _ := application.Storage.GetFavoriteAlbumIDs()
+	if favAlbums == nil {
+		favAlbums = make(map[string]bool)
+	}
+	favArtists, _ := application.Storage.GetFavoriteArtistIDs()
+	if favArtists == nil {
+		favArtists = make(map[string]bool)
 	}
 
 	leadSec := 0.30
@@ -193,6 +226,8 @@ func New(application *app.App) Model {
 		notifications:      []notification{{Message: initialStatus, At: time.Now()}},
 		lastTick:           time.Now(),
 		favoriteMap:        favs,
+		favoriteAlbumMap:   favAlbums,
+		favoriteArtistMap:  favArtists,
 		lyricsLeadOffset:   leadSec,
 		i18n:               msgBundle,
 	}
@@ -214,15 +249,115 @@ func (m *Model) notify(message string) {
 	}
 }
 
-func (m Model) selectedTrackForAction() *library.Track {
-	if len(m.searchResults) > 0 && m.contentIndex >= 0 && m.contentIndex < len(m.searchResults) {
-		return m.searchResults[m.contentIndex].Track
+func (m Model) currentContentListKind() contentListKind {
+	if m.selectedAlbum != nil {
+		return contentListTracks
 	}
-	if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
-		track := m.tracks[m.contentIndex]
-		return &track
+	if len(m.searchResults) > 0 {
+		return contentListSearch
+	}
+	switch m.activeCategory {
+	case CategoryArtists:
+		if m.selectedArtist == nil {
+			return contentListArtists
+		}
+		return contentListAlbums
+	case CategoryAlbums, CategorySingles:
+		return contentListAlbums
+	case CategoryTracks, CategoryMostPlayed, CategoryQueue:
+		return contentListTracks
+	case CategoryPlaylists:
+		if m.selectedPlaylist == nil {
+			return contentListPlaylists
+		}
+		return contentListTracks
+	case CategoryFavorites:
+		if m.selectedArtist != nil {
+			return contentListAlbums
+		}
+		switch m.favoritesSection {
+		case favoritesSectionTracks:
+			return contentListTracks
+		case favoritesSectionAlbums:
+			return contentListAlbums
+		case favoritesSectionArtists:
+			return contentListArtists
+		default:
+			return contentListFavoritesMenu
+		}
+	}
+	return contentListNone
+}
+
+func (m Model) selectedTrackForAction() *library.Track {
+	switch m.currentContentListKind() {
+	case contentListSearch:
+		if m.contentIndex >= 0 && m.contentIndex < len(m.searchResults) {
+			return m.searchResults[m.contentIndex].Track
+		}
+		return nil
+	case contentListTracks:
+		if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
+			track := m.tracks[m.contentIndex]
+			return &track
+		}
+		return nil
 	}
 	return nil
+}
+
+func (m *Model) resetSearchState() {
+	if m.searchGeneration != nil {
+		m.searchGeneration.Add(1)
+	}
+	m.searchMode = false
+	m.searchQuery = ""
+	m.searchResults = nil
+	m.searchRestorePosition = contentPosition{}
+	m.searchRestorePanel = PanelSidebar
+}
+
+func (m *Model) switchCategory(cat LibraryCategory) tea.Cmd {
+	m.resetSearchState()
+	if m.activeCategory != cat {
+		m.artists = nil
+		m.albums = nil
+		m.tracks = nil
+		m.playlists = nil
+	} else if cat == CategoryFavorites && (m.selectedArtist != nil || m.selectedAlbum != nil) {
+		m.artists = nil
+		m.albums = nil
+		m.tracks = nil
+	}
+	m.activeCategory = cat
+	m.sidebarIndex = int(cat)
+	m.favoritesSection = favoritesSectionMenu
+	m.selectedArtist = nil
+	m.selectedAlbum = nil
+	m.selectedPlaylist = nil
+	m.savedFavoritesMenuPosition = contentPosition{}
+	m.savedArtistPosition = contentPosition{}
+	m.savedAlbumPosition = contentPosition{}
+	m.savedPlaylistPosition = contentPosition{}
+	m.contentPosition = contentPosition{}
+	m.activePanel = PanelContent
+	return tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+}
+
+func (m *Model) clampContentSelection() {
+	count := m.getContentItemCount()
+	if count == 0 {
+		m.contentPosition = contentPosition{}
+		return
+	}
+	if m.contentIndex >= count {
+		m.contentIndex = count - 1
+	}
+	if m.contentIndex < 0 {
+		m.contentIndex = 0
+	}
+	rows := m.currentContentListHeight(m.mainHeightWithoutInput(), m.getAlbumCardHeight())
+	m.contentOffset, _ = m.contentWindow(count, rows)
 }
 
 func (m Model) shortcut(action, key string) bool {
@@ -272,8 +407,16 @@ func (m Model) loadCategoryDataCmd() tea.Cmd {
 			pls, err := m.app.Storage.GetPlaylists()
 			return DataLoadedMsg{Category: cat, Playlists: pls, Err: err}
 		case CategoryFavorites:
-			favs, err := m.app.Storage.GetFavorites()
-			return DataLoadedMsg{Category: cat, Tracks: favs, Err: err}
+			favTracks, err := m.app.Storage.GetFavorites()
+			if err != nil {
+				return DataLoadedMsg{Category: cat, Err: err}
+			}
+			favAlbums, err := m.app.Storage.GetFavoriteAlbums()
+			if err != nil {
+				return DataLoadedMsg{Category: cat, Err: err}
+			}
+			favArtists, err := m.app.Storage.GetFavoriteArtists()
+			return DataLoadedMsg{Category: cat, Tracks: favTracks, Albums: favAlbums, Artists: favArtists, Err: err}
 		case CategoryMostPlayed:
 			mostPlayed, err := m.app.Storage.GetMostPlayedTracks(30)
 			return DataLoadedMsg{Category: cat, Tracks: mostPlayed, Err: err}
@@ -303,14 +446,11 @@ func (m Model) searchCmd(query string) tea.Cmd {
 }
 
 func (m Model) clearSearch() (tea.Model, tea.Cmd) {
-	if m.searchGeneration != nil {
-		m.searchGeneration.Add(1)
-	}
-	m.searchMode = false
-	m.searchQuery = ""
-	m.searchResults = nil
-	m.contentPosition = m.searchRestorePosition
-	m.activePanel = m.searchRestorePanel
+	restorePos := m.searchRestorePosition
+	restorePanel := m.searchRestorePanel
+	m.resetSearchState()
+	m.contentPosition = restorePos
+	m.activePanel = restorePanel
 	return m, nil
 }
 
@@ -420,16 +560,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if favs, err := m.app.Storage.GetFavoriteIDs(); err == nil && favs != nil {
 			m.favoriteMap = favs
 		}
+		if favAlbs, err := m.app.Storage.GetFavoriteAlbumIDs(); err == nil && favAlbs != nil {
+			m.favoriteAlbumMap = favAlbs
+		}
+		if favArts, err := m.app.Storage.GetFavoriteArtistIDs(); err == nil && favArts != nil {
+			m.favoriteArtistMap = favArts
+		}
+		if msg.Category != m.activeCategory {
+			return m, nil
+		}
+		if m.selectedAlbum != nil || m.selectedArtist != nil || m.selectedPlaylist != nil {
+			return m, nil
+		}
 		switch msg.Category {
 		case CategoryArtists:
 			m.artists = msg.Artists
 		case CategoryAlbums, CategorySingles:
 			m.albums = msg.Albums
-		case CategoryTracks, CategoryFavorites, CategoryMostPlayed, CategoryQueue:
+		case CategoryTracks, CategoryMostPlayed, CategoryQueue:
 			m.tracks = msg.Tracks
+		case CategoryFavorites:
+			m.tracks = msg.Tracks
+			m.albums = msg.Albums
+			m.artists = msg.Artists
 		case CategoryPlaylists:
 			m.playlists = msg.Playlists
 		}
+		m.clampContentSelection()
 		return m, nil
 
 	case SearchResultsMsg:
@@ -754,6 +911,9 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// Toggle favorite for current selection
 		return m.handleToggleFavorite()
 
+	case "F":
+		return m.handleToggleDetailFavorite()
+
 	default:
 		m.pendingKey = ""
 	}
@@ -768,6 +928,11 @@ func (m *Model) navigateBack() (bool, tea.Cmd) {
 	if m.selectedAlbum != nil {
 		m.selectedAlbum = nil
 		m.contentPosition = m.savedAlbumPosition
+		if m.selectedArtist != nil {
+			albums, _ := m.app.Storage.GetAlbumsByArtist(m.selectedArtist.ID)
+			m.albums = albums
+			return true, m.coverManager.ClearCmd()
+		}
 		return true, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
 	}
 	if m.selectedArtist != nil {
@@ -778,6 +943,11 @@ func (m *Model) navigateBack() (bool, tea.Cmd) {
 	if m.selectedPlaylist != nil {
 		m.selectedPlaylist = nil
 		m.contentPosition = m.savedPlaylistPosition
+		return true, m.loadCategoryDataCmd()
+	}
+	if m.activeCategory == CategoryFavorites && m.favoritesSection != favoritesSectionMenu {
+		m.favoritesSection = favoritesSectionMenu
+		m.contentPosition = m.savedFavoritesMenuPosition
 		return true, m.loadCategoryDataCmd()
 	}
 	if m.sidebarVisible {
@@ -801,20 +971,25 @@ func (m Model) handleBack() (tea.Model, tea.Cmd) {
 
 func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 	if m.activePanel == PanelSidebar {
-		// Change active category and focus content (reset positions when navigating via library menu)
-		m.activeCategory = LibraryCategory(m.sidebarIndex)
-		m.selectedArtist = nil
-		m.selectedAlbum = nil
-		m.selectedPlaylist = nil
-		m.savedArtistPosition = contentPosition{}
-		m.savedAlbumPosition = contentPosition{}
-		m.savedPlaylistPosition = contentPosition{}
-		m.contentPosition = contentPosition{}
-		m.activePanel = PanelContent
-		return m, tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+		return m, m.switchCategory(LibraryCategory(m.sidebarIndex))
 	}
 
 	// Content Panel
+	if m.selectedAlbum != nil {
+		if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
+			t := m.tracks[m.contentIndex]
+			if !t.IsAvailable {
+				m.statusMsg = fmt.Sprintf(m.i18n.TrackUnavailable, t.Title)
+				return m, nil
+			}
+			m.app.PlayAlbum(m.selectedAlbum.ID, m.contentIndex)
+			m.statusMsg = fmt.Sprintf(m.i18n.NowPlaying, t.Title)
+			m.playerStatus = m.app.Player.GetStatus()
+			m.updateCurrentLyrics()
+		}
+		return m, nil
+	}
+
 	if len(m.searchResults) > 0 {
 		if m.contentIndex >= 0 && m.contentIndex < len(m.searchResults) {
 			res := m.searchResults[m.contentIndex]
@@ -833,8 +1008,7 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 			case "album":
 				if res.Album != nil {
 					m.selectedAlbum = res.Album
-					m.searchResults = nil
-					m.searchMode = false
+					m.resetSearchState()
 					tracks, _ := m.app.Storage.GetTracksByAlbum(res.Album.ID)
 					m.tracks = tracks
 					m.contentPosition = contentPosition{}
@@ -843,8 +1017,7 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 			case "artist":
 				if res.Artist != nil {
 					m.selectedArtist = res.Artist
-					m.searchResults = nil
-					m.searchMode = false
+					m.resetSearchState()
 					albums, _ := m.app.Storage.GetAlbumsByArtist(res.Artist.ID)
 					m.albums = albums
 					m.contentPosition = contentPosition{}
@@ -852,8 +1025,7 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 			case "playlist":
 				if res.Playlist != nil {
 					m.selectedPlaylist = res.Playlist
-					m.searchResults = nil
-					m.searchMode = false
+					m.resetSearchState()
 					tracks, _ := m.app.Storage.GetPlaylistTracks(res.Playlist.ID)
 					m.tracks = tracks
 					m.contentPosition = contentPosition{}
@@ -923,7 +1095,7 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case CategoryTracks, CategoryFavorites, CategoryMostPlayed:
+	case CategoryTracks, CategoryMostPlayed:
 		if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
 			t := m.tracks[m.contentIndex]
 			if !t.IsAvailable {
@@ -932,6 +1104,65 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 			}
 			m.app.PlayQueue(m.tracks, m.contentIndex)
 			m.statusMsg = fmt.Sprintf(m.i18n.NowPlaying, t.Title)
+		}
+
+	case CategoryFavorites:
+		if m.selectedArtist != nil {
+			if m.contentIndex >= 0 && m.contentIndex < len(m.albums) {
+				m.savedAlbumPosition = m.contentPosition
+				alb := m.albums[m.contentIndex]
+				m.selectedAlbum = &alb
+				m.contentPosition = contentPosition{}
+				tracks, _ := m.app.Storage.GetTracksByAlbum(alb.ID)
+				m.tracks = tracks
+				return m, m.loadAlbumCoverCmd(&alb)
+			}
+		} else {
+			switch m.favoritesSection {
+			case favoritesSectionMenu:
+				m.savedFavoritesMenuPosition = m.contentPosition
+				switch m.contentIndex {
+				case 0:
+					m.favoritesSection = favoritesSectionTracks
+				case 1:
+					m.favoritesSection = favoritesSectionAlbums
+				case 2:
+					m.favoritesSection = favoritesSectionArtists
+				default:
+					return m, nil
+				}
+				m.contentPosition = contentPosition{}
+				return m, m.loadCategoryDataCmd()
+			case favoritesSectionTracks:
+				if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
+					t := m.tracks[m.contentIndex]
+					if !t.IsAvailable {
+						m.statusMsg = fmt.Sprintf(m.i18n.TrackUnavailable, t.Title)
+						return m, nil
+					}
+					m.app.PlayQueue(m.tracks, m.contentIndex)
+					m.statusMsg = fmt.Sprintf(m.i18n.NowPlaying, t.Title)
+				}
+			case favoritesSectionAlbums:
+				if m.contentIndex >= 0 && m.contentIndex < len(m.albums) {
+					m.savedAlbumPosition = m.contentPosition
+					alb := m.albums[m.contentIndex]
+					m.selectedAlbum = &alb
+					m.contentPosition = contentPosition{}
+					tracks, _ := m.app.Storage.GetTracksByAlbum(alb.ID)
+					m.tracks = tracks
+					return m, m.loadAlbumCoverCmd(&alb)
+				}
+			case favoritesSectionArtists:
+				if m.contentIndex >= 0 && m.contentIndex < len(m.artists) {
+					m.savedArtistPosition = m.contentPosition
+					art := m.artists[m.contentIndex]
+					m.selectedArtist = &art
+					m.contentPosition = contentPosition{}
+					albums, _ := m.app.Storage.GetAlbumsByArtist(art.ID)
+					m.albums = albums
+				}
+			}
 		}
 
 	case CategoryPlaylists:
@@ -974,8 +1205,40 @@ func (m Model) handleEnterOrForward() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleAddToQueue() (tea.Model, tea.Cmd) {
-	if m.activePanel == PanelContent {
-		if len(m.tracks) > 0 && m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
+	if m.activePanel != PanelContent {
+		return m, nil
+	}
+	enqueueAlbum := func(alb library.Album) {
+		tracks, _ := m.app.Storage.GetTracksByAlbum(alb.ID)
+		enqueued := 0
+		for _, t := range tracks {
+			if t.IsAvailable {
+				m.app.EnqueueTrack(t)
+				enqueued++
+			}
+		}
+		if enqueued > 0 {
+			m.statusMsg = fmt.Sprintf(m.i18n.AlbumAddedToQueue, alb.Title)
+		}
+	}
+
+	switch m.currentContentListKind() {
+	case contentListSearch:
+		if m.contentIndex >= 0 && m.contentIndex < len(m.searchResults) {
+			res := m.searchResults[m.contentIndex]
+			if res.Track != nil {
+				if !res.Track.IsAvailable {
+					m.statusMsg = fmt.Sprintf(m.i18n.TrackUnavailable, res.Track.Title)
+					return m, nil
+				}
+				m.app.EnqueueTrack(*res.Track)
+				m.statusMsg = fmt.Sprintf(m.i18n.AddedToQueue, res.Track.Title)
+			} else if res.Album != nil {
+				enqueueAlbum(*res.Album)
+			}
+		}
+	case contentListTracks:
+		if m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
 			t := m.tracks[m.contentIndex]
 			if !t.IsAvailable {
 				m.statusMsg = fmt.Sprintf(m.i18n.TrackUnavailable, t.Title)
@@ -983,42 +1246,138 @@ func (m Model) handleAddToQueue() (tea.Model, tea.Cmd) {
 			}
 			m.app.EnqueueTrack(t)
 			m.statusMsg = fmt.Sprintf(m.i18n.AddedToQueue, t.Title)
-		} else if m.selectedAlbum == nil && len(m.albums) > 0 && m.contentIndex >= 0 && m.contentIndex < len(m.albums) {
-			alb := m.albums[m.contentIndex]
-			tracks, _ := m.app.Storage.GetTracksByAlbum(alb.ID)
-			enqueued := 0
-			for _, t := range tracks {
-				if t.IsAvailable {
-					m.app.EnqueueTrack(t)
-					enqueued++
-				}
-			}
-			if enqueued > 0 {
-				m.statusMsg = fmt.Sprintf(m.i18n.AlbumAddedToQueue, alb.Title)
-			}
+		}
+	case contentListAlbums:
+		if m.contentIndex >= 0 && m.contentIndex < len(m.albums) {
+			enqueueAlbum(m.albums[m.contentIndex])
 		}
 	}
 	return m, nil
 }
 
+func (m *Model) toggleFavoriteTrack(t library.Track) (bool, error) {
+	isFav, err := m.app.Storage.ToggleFavorite(t.ID)
+	if err != nil {
+		return false, err
+	}
+	if m.favoriteMap == nil {
+		m.favoriteMap = make(map[string]bool)
+	}
+	m.favoriteMap[t.ID] = isFav
+	if isFav {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavAdded, t.Title)
+	} else {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavRemoved, t.Title)
+	}
+	return isFav, nil
+}
+
+func (m *Model) toggleFavoriteAlbum(alb library.Album) (bool, error) {
+	isFav, err := m.app.Storage.ToggleFavoriteAlbum(alb.ID)
+	if err != nil {
+		return false, err
+	}
+	if m.favoriteAlbumMap == nil {
+		m.favoriteAlbumMap = make(map[string]bool)
+	}
+	m.favoriteAlbumMap[alb.ID] = isFav
+	if isFav {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavAlbumAdded, alb.Title)
+	} else {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavAlbumRemoved, alb.Title)
+	}
+	return isFav, nil
+}
+
+func (m *Model) toggleFavoriteArtist(art library.Artist) (bool, error) {
+	isFav, err := m.app.Storage.ToggleFavoriteArtist(art.ID)
+	if err != nil {
+		return false, err
+	}
+	if m.favoriteArtistMap == nil {
+		m.favoriteArtistMap = make(map[string]bool)
+	}
+	m.favoriteArtistMap[art.ID] = isFav
+	if isFav {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavArtistAdded, art.Name)
+	} else {
+		m.statusMsg = fmt.Sprintf(m.i18n.FavArtistRemoved, art.Name)
+	}
+	return isFav, nil
+}
+
 func (m Model) handleToggleFavorite() (tea.Model, tea.Cmd) {
-	if m.activePanel == PanelContent && len(m.tracks) > 0 && m.contentIndex >= 0 && m.contentIndex < len(m.tracks) {
-		t := m.tracks[m.contentIndex]
-		isFav, err := m.app.Storage.ToggleFavorite(t.ID)
-		if err == nil {
-			if m.favoriteMap == nil {
-				m.favoriteMap = make(map[string]bool)
+	if m.activePanel != PanelContent {
+		return m, nil
+	}
+	switch m.currentContentListKind() {
+	case contentListSearch:
+		if m.contentIndex < 0 || m.contentIndex >= len(m.searchResults) {
+			return m, nil
+		}
+		res := m.searchResults[m.contentIndex]
+		switch res.EntityType {
+		case "track":
+			if res.Track != nil {
+				_, _ = m.toggleFavoriteTrack(*res.Track)
 			}
-			m.favoriteMap[t.ID] = isFav
-			if isFav {
-				m.statusMsg = fmt.Sprintf(m.i18n.FavAdded, t.Title)
-			} else {
-				m.statusMsg = fmt.Sprintf(m.i18n.FavRemoved, t.Title)
-				if m.activeCategory == CategoryFavorites {
-					return m, m.loadCategoryDataCmd()
-				}
+		case "album":
+			if res.Album != nil {
+				_, _ = m.toggleFavoriteAlbum(*res.Album)
+			}
+		case "artist":
+			if res.Artist != nil {
+				_, _ = m.toggleFavoriteArtist(*res.Artist)
 			}
 		}
+
+	case contentListTracks:
+		if m.contentIndex < 0 || m.contentIndex >= len(m.tracks) {
+			return m, nil
+		}
+		t := m.tracks[m.contentIndex]
+		isFav, err := m.toggleFavoriteTrack(t)
+		if err == nil && !isFav && m.activeCategory == CategoryFavorites && m.selectedAlbum == nil {
+			m.tracks = append(m.tracks[:m.contentIndex], m.tracks[m.contentIndex+1:]...)
+			m.clampContentSelection()
+			return m, m.loadCategoryDataCmd()
+		}
+
+	case contentListAlbums:
+		if m.contentIndex < 0 || m.contentIndex >= len(m.albums) {
+			return m, nil
+		}
+		alb := m.albums[m.contentIndex]
+		isFav, err := m.toggleFavoriteAlbum(alb)
+		if err == nil && !isFav && m.activeCategory == CategoryFavorites && m.selectedArtist == nil {
+			m.albums = append(m.albums[:m.contentIndex], m.albums[m.contentIndex+1:]...)
+			m.clampContentSelection()
+			return m, m.loadCategoryDataCmd()
+		}
+
+	case contentListArtists:
+		if m.contentIndex < 0 || m.contentIndex >= len(m.artists) {
+			return m, nil
+		}
+		art := m.artists[m.contentIndex]
+		isFav, err := m.toggleFavoriteArtist(art)
+		if err == nil && !isFav && m.activeCategory == CategoryFavorites {
+			m.artists = append(m.artists[:m.contentIndex], m.artists[m.contentIndex+1:]...)
+			m.clampContentSelection()
+			return m, m.loadCategoryDataCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleToggleDetailFavorite() (tea.Model, tea.Cmd) {
+	if m.selectedAlbum != nil {
+		_, _ = m.toggleFavoriteAlbum(*m.selectedAlbum)
+		return m, nil
+	}
+	if m.selectedArtist != nil {
+		_, _ = m.toggleFavoriteArtist(*m.selectedArtist)
+		return m, nil
 	}
 	return m, nil
 }
@@ -1028,6 +1387,20 @@ func (m Model) isFavorite(trackID string) bool {
 		return false
 	}
 	return m.favoriteMap[trackID]
+}
+
+func (m Model) isFavoriteAlbum(albumID string) bool {
+	if m.favoriteAlbumMap == nil || albumID == "" {
+		return false
+	}
+	return m.favoriteAlbumMap[albumID]
+}
+
+func (m Model) isFavoriteArtist(artistID string) bool {
+	if m.favoriteArtistMap == nil || artistID == "" {
+		return false
+	}
+	return m.favoriteArtistMap[artistID]
 }
 
 func (m *Model) moveSelection(delta int) {
@@ -1050,7 +1423,7 @@ func (m *Model) moveContentSelection(delta int, scroll bool) {
 	if count == 0 {
 		return
 	}
-	rows := contentListHeight(m.mainHeightWithoutInput(), m.getAlbumCardHeight())
+	rows := m.currentContentListHeight(m.mainHeightWithoutInput(), m.getAlbumCardHeight())
 	m.contentOffset, _ = m.contentWindow(count, rows)
 	if scroll {
 		m.contentOffset += delta
@@ -1064,31 +1437,19 @@ func (m *Model) moveToEnd() {
 }
 
 func (m Model) getContentItemCount() int {
-	if m.selectedAlbum != nil {
-		return len(m.tracks)
-	}
-	if len(m.searchResults) > 0 {
+	switch m.currentContentListKind() {
+	case contentListSearch:
 		return len(m.searchResults)
-	}
-
-	switch m.activeCategory {
-	case CategoryArtists:
-		if m.selectedArtist == nil {
-			return len(m.artists)
-		}
+	case contentListArtists:
+		return len(m.artists)
+	case contentListAlbums:
 		return len(m.albums)
-
-	case CategoryAlbums, CategorySingles:
-		return len(m.albums)
-
-	case CategoryTracks, CategoryFavorites, CategoryMostPlayed, CategoryQueue:
+	case contentListTracks:
 		return len(m.tracks)
-
-	case CategoryPlaylists:
-		if m.selectedPlaylist == nil {
-			return len(m.playlists)
-		}
-		return len(m.tracks)
+	case contentListPlaylists:
+		return len(m.playlists)
+	case contentListFavoritesMenu:
+		return 3
 	}
 	return 0
 }

@@ -15,18 +15,25 @@ type Messages struct {
 	CatQueue      string
 
 	// Header & Panels
-	AppTitle        string
-	LibraryHeader   string
-	StartingPlayer  string
-	SearchResults   string // "Search Results (%d)"
-	TracksHeader    string // "── Tracks (%d) ──"
-	YearLabel       string // "Year: %d"
-	DurationLabel   string // "Duration: %s"
-	EmptyArtists    string
-	EmptyAlbums     string
-	EmptyTracks     string
-	EmptyPlaylists  string
-	EmptyMostPlayed string
+	AppTitle          string
+	LibraryHeader     string
+	StartingPlayer    string
+	SearchResults     string // "Search Results (%d)"
+	TracksHeader      string // "── Tracks (%d) ──"
+	YearLabel         string // "Year: %d"
+	DurationLabel     string // "Duration: %s"
+	EmptyArtists      string
+	EmptyAlbums       string
+	EmptyTracks       string
+	EmptyPlaylists    string
+	EmptyMostPlayed   string
+	EmptyFavTracks    string
+	EmptyFavAlbums    string
+	EmptyFavArtists   string
+	FavSectionTracks  string // "Tracks"
+	FavSectionAlbums  string // "Albums"
+	FavSectionArtists string // "Artists"
+	VariousArtists    string // "Various Artists"
 
 	// Entity Labels & Tags
 	TagArtist     string // "[ARTIST]"
@@ -108,6 +115,10 @@ type Messages struct {
 	AlbumAddedToQueue       string // "Album '%s' added to queue"
 	FavAdded                string // "Added to favorites: %s"
 	FavRemoved              string // "Removed from favorites: %s"
+	FavAlbumAdded           string // "Album added to favorites: %s"
+	FavAlbumRemoved         string // "Album removed from favorites: %s"
+	FavArtistAdded          string // "Artist added to favorites: %s"
+	FavArtistRemoved        string // "Artist removed from favorites: %s"
 	OffsetAdjusted          string // "Lyrics offset adjusted to: %+.0fms"
 	OffsetCurrent           string // "Current lyrics offset: %+.0fms (usage: :offset <ms>)"
 	LangAdjusted            string // "Language set to: %s"

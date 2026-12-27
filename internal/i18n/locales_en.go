@@ -12,18 +12,25 @@ var enMessages = Messages{
 	CatQueue:      "Queue",
 
 	// Header & Panels
-	AppTitle:        "MuziTUI",
-	LibraryHeader:   "── LIBRARY ──",
-	StartingPlayer:  "Starting music player...",
-	SearchResults:   "Search Results (%d)",
-	TracksHeader:    "\n── Tracks (%d) ──────────────────────────",
-	YearLabel:       "Year: %d",
-	DurationLabel:   "Duration: %s",
-	EmptyArtists:    "No artists in library. Press :rescan to index.",
-	EmptyAlbums:     "No albums found.",
-	EmptyTracks:     "No tracks found.",
-	EmptyPlaylists:  "No playlists created.",
-	EmptyMostPlayed: "No tracks played yet.",
+	AppTitle:          "MuziTUI",
+	LibraryHeader:     "── LIBRARY ──",
+	StartingPlayer:    "Starting music player...",
+	SearchResults:     "Search Results (%d)",
+	TracksHeader:      "\n── Tracks (%d) ──────────────────────────",
+	YearLabel:         "Year: %d",
+	DurationLabel:     "Duration: %s",
+	EmptyArtists:      "No artists in library. Press :rescan to index.",
+	EmptyAlbums:       "No albums found.",
+	EmptyTracks:       "No tracks found.",
+	EmptyPlaylists:    "No playlists created.",
+	EmptyMostPlayed:   "No tracks played yet.",
+	EmptyFavTracks:    "No favorite tracks yet. Press f on a track to favorite it.",
+	EmptyFavAlbums:    "No favorite albums yet. Press f on an album to favorite it.",
+	EmptyFavArtists:   "No favorite artists yet. Press f on an artist to favorite it.",
+	FavSectionTracks:  "Tracks",
+	FavSectionAlbums:  "Albums",
+	FavSectionArtists: "Artists",
+	VariousArtists:    "Various Artists",
 
 	// Entity Labels & Tags
 	TagArtist:     "[ARTIST]",
@@ -41,8 +48,8 @@ var enMessages = Messages{
 	CardInfoLabel:   "Info:",
 	CardYearLabel:   "Year: %d",
 	CardMetaText:    "Tracks: %d • Duration: %s",
-	CardHintsFull:   "[Enter] Play album  [a] Add to queue  [h/q] Back",
-	CardHintsShort:  "[Enter] Play  [a] Queue  [h] Back",
+	CardHintsFull:   "[Enter] Play album  [a] Add to queue  [F] Favorite  [h/q] Back",
+	CardHintsShort:  "[Enter] Play  [a] Queue  [F] Fav  [h] Back",
 
 	// Player Bar
 	PlayingTag:      "▶ PLAYING",
@@ -95,6 +102,10 @@ var enMessages = Messages{
 	AlbumAddedToQueue:  "Album '%s' added to queue",
 	FavAdded:           "Added to favorites: %s",
 	FavRemoved:         "Removed from favorites: %s",
+	FavAlbumAdded:      "Album added to favorites: %s",
+	FavAlbumRemoved:    "Album removed from favorites: %s",
+	FavArtistAdded:     "Artist added to favorites: %s",
+	FavArtistRemoved:   "Artist removed from favorites: %s",
 	OffsetAdjusted:     "Lyrics offset adjusted to: %+.0fms",
 	OffsetCurrent:      "Current lyrics offset: %+.0fms (usage: :offset <ms>)",
 	LangAdjusted:       "Language set to: %s",
@@ -177,7 +188,8 @@ var enMessages = Messages{
    Playback & Controls
    ───────────────────
    p / Space        Play or pause playback
-   f                Favorite / unfavorite selected track
+   f                Favorite / unfavorite selected item (track, album, artist)
+   F                Favorite / unfavorite currently open album or artist
    L                Toggle loop for current track
    Ctrl+M           Mute or unmute audio
    a                Add selected track (or album) to queue

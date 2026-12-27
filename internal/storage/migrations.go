@@ -1,6 +1,12 @@
 package storage
 
-import "fmt"
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+
+	"music/internal/library"
+)
 
 func (s *Storage) migrate() error {
 	_, err := s.db.Exec(`
@@ -80,11 +86,296 @@ func (s *Storage) migrate() error {
 			return err
 		}
 	}
+	var migration10Applied int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 10`).Scan(&migration10Applied)
+	if migration10Applied == 0 {
+		if err := s.applyMigration10(); err != nil {
+			return err
+		}
+	}
 	if err := s.verifySchema(); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (s *Storage) applyMigration10() error {
+	_, _ = s.db.Exec(`PRAGMA foreign_keys = OFF`)
+	defer func() {
+		_, _ = s.db.Exec(`PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS favorite_albums (
+			album_id TEXT PRIMARY KEY REFERENCES albums(id),
+			added_at DATETIME NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS favorite_artists (
+			artist_id TEXT PRIMARY KEY REFERENCES artists(id),
+			added_at DATETIME NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("migration 10: create favorite tables: %w", err)
+	}
+
+	// Load existing favorite album IDs so consolidation prefers already-favorited rows if present.
+	favAlbums := make(map[string]bool)
+	favRows, err := tx.Query(`SELECT album_id FROM favorite_albums`)
+	if err != nil {
+		return fmt.Errorf("migration 10: read favorite_albums: %w", err)
+	}
+	for favRows.Next() {
+		var id string
+		if err := favRows.Scan(&id); err != nil {
+			favRows.Close()
+			return fmt.Errorf("migration 10: scan favorite_albums: %w", err)
+		}
+		favAlbums[id] = true
+	}
+	if err := favRows.Err(); err != nil {
+		favRows.Close()
+		return fmt.Errorf("migration 10: iterate favorite_albums: %w", err)
+	}
+	favRows.Close()
+
+	if _, err := tx.Exec(`
+		DROP TABLE IF EXISTS albums_new;
+		CREATE TABLE albums_new (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			artist_id TEXT REFERENCES artists(id) ON DELETE CASCADE,
+			artist_name TEXT,
+			year INTEGER DEFAULT 0,
+			cover_art_path TEXT,
+			track_count INTEGER DEFAULT 0,
+			duration REAL DEFAULT 0,
+			disc_count INTEGER DEFAULT 1,
+			is_single BOOLEAN DEFAULT 0,
+			canonical_key TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("migration 10: create albums_new: %w", err)
+	}
+
+	type rawAlbum struct {
+		id         string
+		title      string
+		artistID   string
+		artistName string
+		year       int
+		coverPath  string
+		trackCount int
+		duration   float64
+		discCount  int
+		isSingle   bool
+		createdAt  string
+		updatedAt  string
+	}
+
+	albRows, err := tx.Query(`
+		SELECT
+			id,
+			title,
+			COALESCE(artist_id, ''),
+			COALESCE(artist_name, ''),
+			COALESCE(year, 0),
+			COALESCE(cover_art_path, ''),
+			COALESCE(track_count, 0),
+			COALESCE(duration, 0),
+			COALESCE(disc_count, 1),
+			COALESCE(is_single, 0),
+			COALESCE(created_at, CURRENT_TIMESTAMP),
+			COALESCE(updated_at, CURRENT_TIMESTAMP)
+		FROM albums
+		ORDER BY created_at ASC, id ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("migration 10: read albums: %w", err)
+	}
+	var existingAlbums []rawAlbum
+	for albRows.Next() {
+		var a rawAlbum
+		if err := albRows.Scan(
+			&a.id, &a.title, &a.artistID, &a.artistName,
+			&a.year, &a.coverPath, &a.trackCount, &a.duration, &a.discCount, &a.isSingle,
+			&a.createdAt, &a.updatedAt,
+		); err != nil {
+			albRows.Close()
+			return fmt.Errorf("migration 10: scan album: %w", err)
+		}
+		existingAlbums = append(existingAlbums, a)
+	}
+	if err := albRows.Err(); err != nil {
+		albRows.Close()
+		return fmt.Errorf("migration 10: iterate albums: %w", err)
+	}
+	albRows.Close()
+
+	grouped := make(map[string][]rawAlbum, len(existingAlbums))
+	var keyOrder []string
+
+	for _, a := range existingAlbums {
+		key, err := resolveMigration10AlbumKey(tx, a.id, a.title, a.artistID, a.artistName)
+		if err != nil {
+			return fmt.Errorf("migration 10: resolve canonical key for album %q: %w", a.id, err)
+		}
+		if _, exists := grouped[key]; !exists {
+			keyOrder = append(keyOrder, key)
+		}
+		grouped[key] = append(grouped[key], a)
+	}
+
+	for _, key := range keyOrder {
+		group := grouped[key]
+		bestIdx := 0
+		for i, cand := range group {
+			best := group[bestIdx]
+			if favAlbums[cand.id] && !favAlbums[best.id] {
+				bestIdx = i
+				continue
+			}
+			if favAlbums[cand.id] == favAlbums[best.id] {
+				if cand.coverPath != "" && best.coverPath == "" {
+					bestIdx = i
+					continue
+				}
+				if (cand.coverPath != "") == (best.coverPath != "") && cand.year > 0 && best.year <= 0 {
+					bestIdx = i
+				}
+			}
+		}
+
+		survivor := group[bestIdx]
+		mergedYear := survivor.year
+		mergedCover := survivor.coverPath
+		mergedIsSingle := survivor.isSingle
+		mergedDiscCount := survivor.discCount
+
+		for _, item := range group {
+			if mergedYear <= 0 && item.year > 0 {
+				mergedYear = item.year
+			}
+			if mergedCover == "" && item.coverPath != "" {
+				mergedCover = item.coverPath
+			}
+			// Never overwrite is_single=0 with is_single=1.
+			if !item.isSingle {
+				mergedIsSingle = false
+			}
+			if item.discCount > mergedDiscCount {
+				mergedDiscCount = item.discCount
+			}
+		}
+		if mergedDiscCount < 1 {
+			mergedDiscCount = 1
+		}
+
+		if _, err := tx.Exec(`
+			INSERT INTO albums_new (
+				id, title, artist_id, artist_name, year, cover_art_path,
+				track_count, duration, disc_count, is_single, canonical_key, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			survivor.id, survivor.title, nullableString(survivor.artistID), survivor.artistName,
+			mergedYear, mergedCover, survivor.trackCount, survivor.duration,
+			mergedDiscCount, mergedIsSingle, key, survivor.createdAt, survivor.updatedAt,
+		); err != nil {
+			return fmt.Errorf("migration 10: insert consolidated album %q: %w", survivor.id, err)
+		}
+
+		for _, item := range group {
+			if item.id == survivor.id {
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE tracks SET album_id = ? WHERE album_id = ?`, survivor.id, item.id); err != nil {
+				return fmt.Errorf("migration 10: reassign tracks from %q to %q: %w", item.id, survivor.id, err)
+			}
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO favorite_albums (album_id, added_at) SELECT ?, added_at FROM favorite_albums WHERE album_id = ?`, survivor.id, item.id); err != nil {
+				return fmt.Errorf("migration 10: migrate favorite_albums from %q to %q: %w", item.id, survivor.id, err)
+			}
+			if _, err := tx.Exec(`DELETE FROM favorite_albums WHERE album_id = ?`, item.id); err != nil {
+				return fmt.Errorf("migration 10: cleanup duplicate favorite_albums %q: %w", item.id, err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`
+		DROP TABLE albums;
+		ALTER TABLE albums_new RENAME TO albums;
+		CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_albums_canonical_key ON albums(canonical_key);
+	`); err != nil {
+		return fmt.Errorf("migration 10: swap albums table: %w", err)
+	}
+
+	if err := updateAlbumAndArtistCountsTx(tx); err != nil {
+		return fmt.Errorf("migration 10: recompute counts: %w", err)
+	}
+
+	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (10, CURRENT_TIMESTAMP);`); err != nil {
+		return fmt.Errorf("migration 10: record version: %w", err)
+	}
+
+	return tx.Commit()
+}
+
+func resolveMigration10AlbumKey(tx *sql.Tx, albumID, albumTitle, artistID, artistName string) (string, error) {
+	rows, err := tx.Query(`
+		SELECT path, COALESCE(artist_id, ''), COALESCE(artist_name, ''), COALESCE(album_title, ''), COALESCE(album_artist, ''), COALESCE(mb_album_id, '')
+		FROM tracks
+		WHERE album_id = ?
+		ORDER BY disc_number ASC, track_number ASC, path ASC
+	`, albumID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	var firstTrack *library.Track
+	for rows.Next() {
+		var tr library.Track
+		if err := rows.Scan(&tr.Path, &tr.ArtistID, &tr.ArtistName, &tr.AlbumTitle, &tr.AlbumArtist, &tr.MusicBrainzAlbumID); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(tr.AlbumTitle) == "" {
+			tr.AlbumTitle = albumTitle
+		}
+		if strings.TrimSpace(tr.MusicBrainzAlbumID) != "" {
+			return library.AlbumCanonicalKey(&tr), nil
+		}
+		if firstTrack == nil {
+			trCopy := tr
+			firstTrack = &trCopy
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	if firstTrack != nil {
+		if firstTrack.Path == "" && library.IsVariousArtists(artistName) {
+			firstTrack.IsCompilation = true
+		}
+		return library.AlbumCanonicalKey(firstTrack), nil
+	}
+
+	normTitle := library.NormalizeAlbumTitle(albumTitle)
+	if library.IsVariousArtists(artistName) {
+		return "comp:" + normTitle, nil
+	}
+	if strings.TrimSpace(artistID) != "" {
+		return "artist:" + strings.ToLower(strings.TrimSpace(artistID)) + "\x00" + normTitle, nil
+	}
+	return "legacy:" + albumID, nil
 }
 
 func (s *Storage) applyMigration9() error {
@@ -107,7 +398,7 @@ func (s *Storage) applyMigration9() error {
 }
 
 func (s *Storage) verifySchema() error {
-	const currentSchemaVersion = 9
+	const currentSchemaVersion = 10
 	rows, err := s.db.Query(`SELECT version FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return fmt.Errorf("schema verification failed: migration history: %w", err)
@@ -142,7 +433,9 @@ func (s *Storage) verifySchema() error {
 	required := map[string][]string{
 		"tracks":            {"id", "path", "fingerprint", "duration", "is_available"},
 		"artists":           {"id", "name", "track_count"},
-		"albums":            {"id", "title", "artist_id", "duration"},
+		"albums":            {"id", "title", "artist_id", "duration", "canonical_key"},
+		"favorite_albums":   {"album_id", "added_at"},
+		"favorite_artists":  {"artist_id", "added_at"},
 		"playback_history":  {"id", "session_id", "end_reason"},
 		"scrobble_queue":    {"id", "status", "next_attempt_at", "session_id"},
 		"schema_migrations": {"version", "applied_at"},
@@ -163,7 +456,7 @@ func (s *Storage) verifySchema() error {
 	if quickCheck != "ok" {
 		return fmt.Errorf("schema verification failed: quick_check=%q", quickCheck)
 	}
-	for _, index := range []string{"idx_tracks_fingerprint", "idx_scrobble_status", "idx_playback_history_track"} {
+	for _, index := range []string{"idx_tracks_fingerprint", "idx_albums_canonical_key", "idx_scrobble_status", "idx_playback_history_track"} {
 		var count int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, index).Scan(&count); err != nil || count != 1 {
 			return fmt.Errorf("schema verification failed: missing index %s", index)

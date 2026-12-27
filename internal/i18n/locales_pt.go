@@ -12,18 +12,25 @@ var ptMessages = Messages{
 	CatQueue:      "Fila de Reprodução",
 
 	// Header & Panels
-	AppTitle:        "MuziTUI",
-	LibraryHeader:   "── BIBLIOTECA ──",
-	StartingPlayer:  "Iniciando player de música...",
-	SearchResults:   "Resultados da Busca (%d)",
-	TracksHeader:    "\n── Faixas (%d) ──────────────────────────",
-	YearLabel:       "Ano: %d",
-	DurationLabel:   "Duração: %s",
-	EmptyArtists:    "Nenhum artista na biblioteca. Pressione :rescan para indexar.",
-	EmptyAlbums:     "Nenhum álbum encontrado.",
-	EmptyTracks:     "Nenhuma faixa encontrada.",
-	EmptyPlaylists:  "Nenhuma playlist criada.",
-	EmptyMostPlayed: "Nenhuma música reproduzida ainda.",
+	AppTitle:          "MuziTUI",
+	LibraryHeader:     "── BIBLIOTECA ──",
+	StartingPlayer:    "Iniciando player de música...",
+	SearchResults:     "Resultados da Busca (%d)",
+	TracksHeader:      "\n── Faixas (%d) ──────────────────────────",
+	YearLabel:         "Ano: %d",
+	DurationLabel:     "Duração: %s",
+	EmptyArtists:      "Nenhum artista na biblioteca. Pressione :rescan para indexar.",
+	EmptyAlbums:       "Nenhum álbum encontrado.",
+	EmptyTracks:       "Nenhuma faixa encontrada.",
+	EmptyPlaylists:    "Nenhuma playlist criada.",
+	EmptyMostPlayed:   "Nenhuma música reproduzida ainda.",
+	EmptyFavTracks:    "Nenhuma música favorita ainda. Pressione f em uma música para favoritar.",
+	EmptyFavAlbums:    "Nenhum álbum favorito ainda. Pressione f em um álbum para favoritar.",
+	EmptyFavArtists:   "Nenhum artista favorito ainda. Pressione f em um artista para favoritar.",
+	FavSectionTracks:  "Músicas",
+	FavSectionAlbums:  "Álbuns",
+	FavSectionArtists: "Artistas",
+	VariousArtists:    "Vários Artistas",
 
 	// Entity Labels & Tags
 	TagArtist:     "[ARTISTA]",
@@ -41,8 +48,8 @@ var ptMessages = Messages{
 	CardInfoLabel:   "Info:",
 	CardYearLabel:   "Ano: %d",
 	CardMetaText:    "Faixas: %d • Duração: %s",
-	CardHintsFull:   "[Enter] Tocar álbum  [a] Adicionar à fila  [h/q] Voltar",
-	CardHintsShort:  "[Enter] Tocar  [a] Fila  [h] Voltar",
+	CardHintsFull:   "[Enter] Tocar álbum  [a] Adicionar à fila  [F] Favorito  [h/q] Voltar",
+	CardHintsShort:  "[Enter] Tocar  [a] Fila  [F] Fav  [h] Voltar",
 
 	// Player Bar
 	PlayingTag:      "▶ TOCANDO",
@@ -95,6 +102,10 @@ var ptMessages = Messages{
 	AlbumAddedToQueue:  "Álbum '%s' adicionado à fila",
 	FavAdded:           "Adicionado aos favoritos: %s",
 	FavRemoved:         "Removido dos favoritos: %s",
+	FavAlbumAdded:      "Álbum adicionado aos favoritos: %s",
+	FavAlbumRemoved:    "Álbum removido dos favoritos: %s",
+	FavArtistAdded:     "Artista adicionado aos favoritos: %s",
+	FavArtistRemoved:   "Artista removido dos favoritos: %s",
 	OffsetAdjusted:     "Offset das legendas ajustado para: %+.0fms",
 	OffsetCurrent:      "Offset das legendas atual: %+.0fms (uso: :offset <ms>)",
 	LangAdjusted:       "Idioma ajustado para: %s",
@@ -177,7 +188,8 @@ var ptMessages = Messages{
    Reprodução & Controles
    ──────────────────────
    p / Space        Pausar ou retomar reprodução
-   f                Favoritar / desfavoritar faixa selecionada
+   f                Favoritar / desfavoritar item selecionado (faixa, álbum, artista)
+   F                Favoritar / desfavoritar álbum ou artista aberto
    L                Alternar loop da faixa atual
    Ctrl+M           Mutar ou desmutar áudio
    a                Adicionar faixa selecionada (ou álbum) à fila

@@ -1041,3 +1041,243 @@ func TestMouseHitbox_CompressedScreenOpenAlbumMatchesRenderedRows(t *testing.T) 
 		})
 	}
 }
+
+func TestMouse_FavoritesVerticalMenuAndUniformHitboxes(t *testing.T) {
+	application := setupTestApp(t)
+	defer application.Close()
+	i18n.SetLocale("en")
+
+	m := New(application)
+	m.i18n = i18n.T()
+	m.width = 100
+	m.height = 30
+	m.activeCategory = CategoryFavorites
+	m.activePanel = PanelContent
+	m.tracks = []library.Track{
+		{ID: "t1", Title: "Track Alpha", ArtistName: "Artist 1", Duration: 180, IsAvailable: true},
+		{ID: "t2", Title: "Track Beta", ArtistName: "Artist 2", Duration: 200, IsAvailable: true},
+	}
+	m.albums = []library.Album{
+		{ID: "a1", Title: "Album One", ArtistID: "art1", ArtistName: "Artist 1", TrackCount: 5},
+	}
+	m.artists = []library.Artist{
+		{ID: "art1", Name: "Artist One", AlbumCount: 1, TrackCount: 5},
+	}
+
+	// Verify rows 3..5 render the 3 vertical Favorites menu items with uniform layout (no tab offset).
+	lines := strings.Split(ansi.Strip(m.View().Content), "\n")
+	if len(lines) <= 6 {
+		t.Fatalf("unexpected view line count %d", len(lines))
+	}
+	if !strings.Contains(lines[3], "Tracks (2)") {
+		t.Fatalf("expected Tracks (2) on row 3, got %q", lines[3])
+	}
+	if !strings.Contains(lines[4], "Albums (1)") {
+		t.Fatalf("expected Albums (1) on row 4, got %q", lines[4])
+	}
+	if !strings.Contains(lines[5], "Artists (1)") {
+		t.Fatalf("expected Artists (1) on row 5, got %q", lines[5])
+	}
+
+	contentX := sidebarWidthFor(m.width) + 4
+	for row, wantIdx := range map[int]int{3: 0, 4: 1, 5: 2} {
+		if hit := m.resolveHitbox(contentX, row); hit.Type != HitboxContentItem || hit.Index != wantIdx {
+			t.Fatalf("row %d hitbox = %+v, want HitboxContentItem index %d", row, hit, wantIdx)
+		}
+	}
+
+	// Single-clicking row 4 ("Albums (1)") opens Favorites > Albums directly.
+	updated, _ := m.Update(tea.MouseClickMsg{X: contentX, Y: 4, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.favoritesSection != favoritesSectionAlbums {
+		t.Fatalf("clicking row 4 gave favoritesSection=%v, want favoritesSectionAlbums", m.favoritesSection)
+	}
+	// Clicking row 3 in the Albums list must select it without treating it as a double-click drill-down.
+	updated, _ = m.Update(tea.MouseClickMsg{X: contentX, Y: 3, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.selectedAlbum != nil || m.contentIndex != 0 {
+		t.Fatalf("expected single click in Albums list to select index 0 without opening album, selectedAlbum=%+v index=%d", m.selectedAlbum, m.contentIndex)
+	}
+
+	// Back to menu, then click row 5 ("Artists (1)").
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
+	m = updated.(Model)
+	if m.favoritesSection != favoritesSectionMenu {
+		t.Fatalf("expected back to favoritesSectionMenu, got %v", m.favoritesSection)
+	}
+	updated, _ = m.Update(tea.MouseClickMsg{X: contentX, Y: 5, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.favoritesSection != favoritesSectionArtists {
+		t.Fatalf("clicking row 5 gave favoritesSection=%v, want favoritesSectionArtists", m.favoritesSection)
+	}
+
+	// Back via Esc, then click row 3 ("Tracks (2)").
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.MouseClickMsg{X: contentX, Y: 3, Button: tea.MouseLeft})
+	m = updated.(Model)
+	if m.favoritesSection != favoritesSectionTracks {
+		t.Fatalf("clicking row 3 gave favoritesSection=%v, want favoritesSectionTracks", m.favoritesSection)
+	}
+}
+
+func TestMouse_AlbumCardHintButtons(t *testing.T) {
+	t.Setenv("KITTY_WINDOW_ID", "1")
+	t.Setenv("TERM", "xterm-kitty")
+	defer i18n.SetLocale("en")
+
+	coverFile := filepath.Join(t.TempDir(), "cover.png")
+
+	cases := []struct {
+		name     string
+		locale   string
+		width    int
+		height   int
+		playLbl  string
+		queueLbl string
+		favLbl   string
+		backLbl  string
+	}{
+		{
+			name:     "en-full",
+			locale:   "en",
+			width:    130,
+			height:   30,
+			playLbl:  "[Enter] Play album",
+			queueLbl: "[a] Add to queue",
+			favLbl:   "[F] Favorite",
+			backLbl:  "[h/q] Back",
+		},
+		{
+			name:     "pt-full",
+			locale:   "pt",
+			width:    130,
+			height:   30,
+			playLbl:  "[Enter] Tocar álbum",
+			queueLbl: "[a] Adicionar à fila",
+			favLbl:   "[F] Favorito",
+			backLbl:  "[h/q] Voltar",
+		},
+		{
+			name:     "en-short",
+			locale:   "en",
+			width:    100,
+			height:   30,
+			playLbl:  "[Enter] Play",
+			queueLbl: "[a] Queue",
+			favLbl:   "[F] Fav",
+			backLbl:  "[h] Back",
+		},
+		{
+			name:     "pt-short",
+			locale:   "pt",
+			width:    100,
+			height:   30,
+			playLbl:  "[Enter] Tocar",
+			queueLbl: "[a] Fila",
+			favLbl:   "[F] Fav",
+			backLbl:  "[h] Volt",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			application := setupTestApp(t)
+			defer application.Close()
+			i18n.SetLocale(tc.locale)
+
+			art, err := application.Storage.UpsertArtist("Test Artist")
+			if err != nil {
+				t.Fatal(err)
+			}
+			alb, err := application.Storage.UpsertAlbum("Test Album", art.ID, art.Name, 2024, coverFile, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trk := &library.Track{
+				ID:          "trk-card-1",
+				Title:       "Track One",
+				ArtistID:    art.ID,
+				ArtistName:  art.Name,
+				AlbumID:     alb.ID,
+				AlbumTitle:  alb.Title,
+				TrackNumber: 1,
+				Duration:    180,
+				Path:        "/music/track1.flac",
+				IsAvailable: true,
+			}
+			if err := application.Storage.UpsertTrack(trk); err != nil {
+				t.Fatal(err)
+			}
+
+			m := New(application)
+			m.i18n = i18n.T()
+			m.width = tc.width
+			m.height = tc.height
+			m.activeCategory = CategoryAlbums
+			m.activePanel = PanelContent
+			m.albums = []library.Album{*alb}
+			m.selectedAlbum = alb
+			m.tracks = []library.Track{*trk}
+
+			lines := strings.Split(ansi.Strip(m.View().Content), "\n")
+			hintsRow := -1
+			var hintsPlain string
+			for y, line := range lines {
+				if strings.Contains(line, tc.favLbl) {
+					hintsRow = y
+					hintsPlain = line
+					break
+				}
+			}
+			if hintsRow < 0 {
+				t.Fatalf("could not find rendered hints row containing %q in view:\n%s", tc.favLbl, strings.Join(lines, "\n"))
+			}
+
+			findLabelX := func(lbl string) int {
+				idx := strings.Index(hintsPlain, lbl)
+				if idx < 0 {
+					t.Fatalf("rendered hints row %q does not contain %q", hintsPlain, lbl)
+				}
+				return ansi.StringWidth(hintsPlain[:idx]) + 1
+			}
+
+			playX := findLabelX(tc.playLbl)
+			queueX := findLabelX(tc.queueLbl)
+			favX := findLabelX(tc.favLbl)
+			backX := findLabelX(tc.backLbl)
+
+			if hit := m.resolveHitbox(playX, hintsRow); hit.Type != HitboxAlbumPlayBtn {
+				t.Fatalf("play button at (%d,%d) resolved to %+v, want HitboxAlbumPlayBtn", playX, hintsRow, hit)
+			}
+			if hit := m.resolveHitbox(queueX, hintsRow); hit.Type != HitboxAlbumQueueBtn {
+				t.Fatalf("queue button at (%d,%d) resolved to %+v, want HitboxAlbumQueueBtn", queueX, hintsRow, hit)
+			}
+			if hit := m.resolveHitbox(favX, hintsRow); hit.Type != HitboxAlbumFavoriteBtn {
+				t.Fatalf("favorite button at (%d,%d) resolved to %+v, want HitboxAlbumFavoriteBtn", favX, hintsRow, hit)
+			}
+			if hit := m.resolveHitbox(backX, hintsRow); hit.Type != HitboxAlbumBackBtn {
+				t.Fatalf("back button at (%d,%d) resolved to %+v, want HitboxAlbumBackBtn", backX, hintsRow, hit)
+			}
+
+			// Clicking [F] Favorite toggles album favorite on, then off.
+			updated, _ := m.Update(tea.MouseClickMsg{X: favX, Y: hintsRow, Button: tea.MouseLeft})
+			m = updated.(Model)
+			if !application.Storage.IsFavoriteAlbum(alb.ID) {
+				t.Fatalf("clicking favorite button at (%d,%d) did not favorite album", favX, hintsRow)
+			}
+			updated, _ = m.Update(tea.MouseClickMsg{X: favX, Y: hintsRow, Button: tea.MouseLeft})
+			m = updated.(Model)
+			if application.Storage.IsFavoriteAlbum(alb.ID) {
+				t.Fatalf("second click on favorite button at (%d,%d) did not unfavorite album", favX, hintsRow)
+			}
+
+			// Clicking [h/q] Back leaves the album detail view.
+			updated, _ = m.Update(tea.MouseClickMsg{X: backX, Y: hintsRow, Button: tea.MouseLeft})
+			m = updated.(Model)
+			if m.selectedAlbum != nil {
+				t.Fatalf("clicking back button at (%d,%d) did not leave album detail", backX, hintsRow)
+			}
+		})
+	}
+}

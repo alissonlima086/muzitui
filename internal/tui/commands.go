@@ -150,30 +150,10 @@ func (m *Model) ExecuteCommand(cmdStr string) tea.Cmd {
 		return nil
 
 	case "queue":
-		m.activeCategory = CategoryQueue
-		m.sidebarIndex = int(CategoryQueue)
-		m.selectedAlbum = nil
-		m.selectedArtist = nil
-		m.selectedPlaylist = nil
-		m.savedArtistPosition = contentPosition{}
-		m.savedAlbumPosition = contentPosition{}
-		m.savedPlaylistPosition = contentPosition{}
-		m.contentPosition = contentPosition{}
-		m.activePanel = PanelContent
-		return tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+		return m.switchCategory(CategoryQueue)
 
 	case "top", "mostplayed":
-		m.activeCategory = CategoryMostPlayed
-		m.sidebarIndex = int(CategoryMostPlayed)
-		m.selectedAlbum = nil
-		m.selectedArtist = nil
-		m.selectedPlaylist = nil
-		m.savedArtistPosition = contentPosition{}
-		m.savedAlbumPosition = contentPosition{}
-		m.savedPlaylistPosition = contentPosition{}
-		m.contentPosition = contentPosition{}
-		m.activePanel = PanelContent
-		return tea.Batch(m.loadCategoryDataCmd(), m.coverManager.ClearCmd())
+		return m.switchCategory(CategoryMostPlayed)
 
 	case "mute":
 		m.app.Player.ToggleMute()

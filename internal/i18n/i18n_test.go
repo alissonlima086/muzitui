@@ -2,6 +2,7 @@ package i18n
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,12 @@ func TestI18n_LocalesAndSwitching(t *testing.T) {
 	if T().PlayingTag != "▶ PLAYING" {
 		t.Errorf("expected '▶ PLAYING' in en, got %q", T().PlayingTag)
 	}
+	if T().FavSectionTracks != "Tracks" || T().FavSectionAlbums != "Albums" || T().FavSectionArtists != "Artists" {
+		t.Errorf("unexpected en FavSection labels: %q / %q / %q", T().FavSectionTracks, T().FavSectionAlbums, T().FavSectionArtists)
+	}
+	if strings.Contains(T().HelpModalText, "1 / 2 / 3") {
+		t.Errorf("HelpModalText (en) should not mention removed 1 / 2 / 3 shortcut")
+	}
 
 	// 2. Switch to Portuguese
 	resolvedPT := SetLocale("pt_BR")
@@ -34,6 +41,12 @@ func TestI18n_LocalesAndSwitching(t *testing.T) {
 	}
 	if T().PlayingTag != "▶ TOCANDO" {
 		t.Errorf("expected '▶ TOCANDO' in pt, got %q", T().PlayingTag)
+	}
+	if T().FavSectionTracks != "Músicas" || T().FavSectionAlbums != "Álbuns" || T().FavSectionArtists != "Artistas" {
+		t.Errorf("unexpected pt FavSection labels: %q / %q / %q", T().FavSectionTracks, T().FavSectionAlbums, T().FavSectionArtists)
+	}
+	if strings.Contains(T().HelpModalText, "1 / 2 / 3") {
+		t.Errorf("HelpModalText (pt) should not mention removed 1 / 2 / 3 shortcut")
 	}
 
 	// 3. Fallback for unrecognized locale -> English
