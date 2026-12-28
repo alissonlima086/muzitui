@@ -119,4 +119,10 @@ var (
 			BorderForeground(ColorSecondary).
 			Background(lipgloss.Color("#1a1b26")).
 			Padding(1, 2)
+
+	// UnlockModalStyle uses the terminal's own foreground and background so
+	// passphrase prompts remain neutral and transparent across themes.
+	UnlockModalStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				Padding(1, 2)
 )

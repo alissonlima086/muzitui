@@ -167,17 +167,19 @@ func (m Model) renderUnlockModal() string {
 	if u.unlocking {
 		masked = m.i18n.Unlocking
 	}
+	title := lipgloss.NewStyle().Bold(true).Render(m.i18n.UnlockTitle)
+	hint := lipgloss.NewStyle().Faint(true).Render(m.i18n.UnlockHint)
 	lines := []string{
-		m.i18n.UnlockTitle,
+		title,
 		"",
 		m.i18n.UnlockPrompt,
 		"",
 		m.i18n.UnlockPassLabel + " " + masked,
 	}
 	if u.errorMsg != "" {
-		lines = append(lines, "", u.errorMsg)
+		lines = append(lines, "", lipgloss.NewStyle().Bold(true).Render(u.errorMsg))
 	}
-	lines = append(lines, "", m.i18n.UnlockHint)
-	modal := HelpModalStyle.Render(strings.Join(lines, "\n"))
+	lines = append(lines, "", hint)
+	modal := UnlockModalStyle.Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal, lipgloss.WithWhitespaceChars(" "))
 }

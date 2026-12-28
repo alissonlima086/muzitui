@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -115,6 +117,74 @@ func TestUnlockModalOpensOnStartupMasksPassphraseAndSupportsSkipAndReopen(t *tes
 	}
 	if application.IsVaultLocked() {
 		t.Fatal("expected vault to be unlocked")
+	}
+}
+
+func TestUnlockModalStyleIsNeutralAndTransparent(t *testing.T) {
+	application := setupLockedTestApp(t, "lb-token-xyz", "secret-vault-passphrase")
+	defer application.Close()
+
+	model := New(application)
+	model.width, model.height = 100, 35
+	model.unlock.errorMsg = "invalid passphrase"
+
+	rendered := model.renderUnlockModal()
+	for _, want := range []string{"╭", "╮", "╰", "╯", model.i18n.UnlockTitle, model.i18n.UnlockPrompt, model.i18n.UnlockPassLabel, model.i18n.UnlockHint, "invalid passphrase"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("unlock modal missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"╔", "╗", "╚", "╝"} {
+		if strings.Contains(rendered, unwanted) {
+			t.Fatalf("unlock modal should use rounded border, found %q", unwanted)
+		}
+	}
+
+	sgrRe := regexp.MustCompile(`\x1b\[([0-9;]*)m`)
+	findColorEscape := func(s string) (string, bool, bool, bool) {
+		var hasSGR, hasBold, hasFaint bool
+		for _, m := range sgrRe.FindAllStringSubmatch(s, -1) {
+			hasSGR = true
+			if m[1] == "" {
+				continue
+			}
+			for _, part := range strings.Split(m[1], ";") {
+				if part == "" {
+					continue
+				}
+				code, err := strconv.Atoi(part)
+				if err != nil {
+					continue
+				}
+				switch {
+				case code == 1:
+					hasBold = true
+				case code == 2:
+					hasFaint = true
+				case code == 38, code == 48,
+					code >= 30 && code <= 37,
+					code >= 40 && code <= 47,
+					code >= 90 && code <= 97,
+					code >= 100 && code <= 107:
+					return m[0], hasSGR, hasBold, hasFaint
+				}
+			}
+		}
+		return "", hasSGR, hasBold, hasFaint
+	}
+
+	// Control check: confirm lipgloss emits SGR color sequences and our detector catches them.
+	if match, _, _, _ := findColorEscape(HelpModalStyle.Render("x")); match == "" {
+		t.Fatal("expected color detector to catch hardcoded color escape in HelpModalStyle")
+	}
+
+	// Ensure SGR attributes (bold title/error, faint hint) are emitted without any foreground/background colors.
+	colorMatch, hasSGR, hasBold, hasFaint := findColorEscape(rendered)
+	if colorMatch != "" {
+		t.Fatalf("unlock modal emitted hardcoded color escape %q", colorMatch)
+	}
+	if !hasSGR || !hasBold || !hasFaint {
+		t.Fatalf("expected SGR bold and faint attributes in unlock modal (hasSGR=%v, hasBold=%v, hasFaint=%v)", hasSGR, hasBold, hasFaint)
 	}
 }
 
